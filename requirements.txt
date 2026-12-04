@@ -1,5 +1,6 @@
 dnspython
-gnureadline
+gnureadline; sys_platform != 'win32'
+pyreadline3; sys_platform == 'win32'
 validators
 dsinternals
 chardet>=3.0.2,<6
@@ -11,4 +12,4 @@ impacket @ git+https://github.com/fortra/impacket.git
 flask
 flask-basicauth
 pycryptodomex
-gssapi
+gssapi; sys_platform != 'win32'

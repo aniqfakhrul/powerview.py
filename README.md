@@ -25,6 +25,9 @@ PowerView.py is an alternative for the awesome original [PowerView.ps1](https://
 ## Installation
 https://github.com/aniqfakhrul/powerview.py/wiki/Installation-Guide
 
+Windows installs use `pyreadline3` and skip the `gssapi` dependency.
+Kerberos authentication on Windows remains unverified.
+
 ### Development checks
 
 ```bash
