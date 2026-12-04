@@ -22,6 +22,7 @@ from powerview.modules.ldapattack import (
     is_nondefault_trustee,
 )
 from powerview.utils.accesscontrol import AccessControl
+from powerview.utils.constants import EXTENDED_RIGHTS_NAME_MAP
 
 DOMAIN = "S-1-5-21-1004336348-1177238915-682003330"
 HELPDESK = f"{DOMAIN}-1337"
@@ -291,6 +292,18 @@ class RightsFilterTests(unittest.TestCase):
 
         found, _ = sweep([denied], rights_filter='WriteMembers')
         self.assertEqual(found, [])
+
+    def test_writemembers_includes_allowed_self_membership(self):
+        allowed = object_ace(HELPDESK, RIGHTS_GUID.WriteMembers.value, mask=ACCESS_MASK.Self.value)
+        denied = object_ace(HELPDESK, RIGHTS_GUID.WriteMembers.value, mask=ACCESS_MASK.Self.value)
+        denied['AceType'] = ldaptypes.ACCESS_DENIED_OBJECT_ACE.ACE_TYPE
+        other_validated_write = object_ace(
+            HELPDESK, EXTENDED_RIGHTS_NAME_MAP['Validated-SPN'], mask=ACCESS_MASK.Self.value,
+        )
+
+        found, _ = sweep([denied, allowed, other_validated_write], rights_filter='WriteMembers')
+
+        self.assertEqual([ace['AccessMask'] for ace in found], [['Self']])
 
     def test_resetpassword_keeps_only_that_extended_right(self):
         aces = [

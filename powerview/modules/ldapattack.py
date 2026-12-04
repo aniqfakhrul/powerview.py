@@ -1328,9 +1328,10 @@ class ACLEnum:
 				and bool(mask & ACCESS_MASK.AllExtendedRights.value)
 			)
 		if rights_filter == 'writemembers':
+			membership_write = ACCESS_MASK.WriteProperties.value | ACCESS_MASK.Self.value
 			return (
 				is_allow and object_type == RIGHTS_GUID.WriteMembers.value
-				and bool(mask & ACCESS_MASK.WriteProperties.value)
+				and bool(mask & membership_write)
 			)
 
 		LOG.debug("[ACLEnum] Unknown rights filter (%s), falling back to any modification right" % rights_filter)
