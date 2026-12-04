@@ -43,6 +43,8 @@ COMMANDS = {
     'Find-ForeignGroup':['-LDAPFilter','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile'],
     'Get-DomainForeignUser':['-LDAPFilter','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile'],
     'Find-ForeignUser':['-LDAPFilter','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile'],
+    'Find-InterestingDomainAcl':['-LDAPFilter','-SearchBase','-Server','-RightsFilter','-IncludeBroadTrustees','-Tombstone','-ResolveGUIDs','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
+    'Invoke-ACLScanner':['-LDAPFilter','-SearchBase','-Server','-RightsFilter','-IncludeBroadTrustees','-Tombstone','-ResolveGUIDs','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
     'Get-DomainTrust':['-Identity','-LDAPFilter','-Properties','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
     'Get-DomainTrustMapping':['-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw', '-NoRecurse'],
     'Get-DomainTrustKey':['-Identity','-Properties','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
