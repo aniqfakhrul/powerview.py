@@ -1,10 +1,12 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
+from impacket.ldap import ldaptypes
 from ldap3.protocol.microsoft import security_descriptor_control
 
-from powerview.modules.ldapattack import ACLEnum, ACCESS_MASK, SIMPLE_PERMISSIONS
+from powerview.modules.ldapattack import ACLEnum, ACCESS_MASK, SIMPLE_PERMISSIONS, create_object_ace
 from powerview.powerview import PowerView
+from powerview.utils.parsers import powerview_arg_parse
 from powerview.utils.query_cache import QueryCache
 from tests import test_cache_and_dns_names
 
@@ -14,6 +16,38 @@ class ACLEnumerationTests(unittest.TestCase):
 		enum = ACLEnum(None, [], 'DC=test')
 		mask = SIMPLE_PERMISSIONS.Read.value | ACCESS_MASK.WriteDACL.value
 		self.assertEqual(enum.parsePerms(mask), ['Read', 'WriteDACL'])
+
+	def test_object_ace_reports_directory_and_standard_rights(self):
+		guid = '11111111-1111-1111-1111-111111111111'
+		ace = create_object_ace(guid, 'S-1-5-11')
+		mask = ACCESS_MASK.ReadProperties.value | ACCESS_MASK.WriteOwner.value
+		ace['Ace']['Mask']['Mask'] = mask
+		enum = ACLEnum(MagicMock(), [], 'DC=test')
+
+		result = enum.parseACE(ldaptypes.ACE(data=ace.getData()))
+
+		self.assertEqual(result['AccessMask'], ['ReadProperty', 'WriteOwner'])
+		self.assertEqual(result['AccessMaskValue'], mask)
+		self.assertEqual(result['ObjectAceTypeGuid'], guid)
+
+	def test_object_ace_full_control_label_preserves_scope_and_extra_rights(self):
+		ace = create_object_ace('11111111-1111-1111-1111-111111111111', 'S-1-5-11')
+		ace['Ace']['Mask']['Mask'] = SIMPLE_PERMISSIONS.FullControl.value | ACCESS_MASK.Synchronize.value
+		enum = ACLEnum(MagicMock(), [], 'DC=test')
+
+		scoped = enum.parseACE(ldaptypes.ACE(data=ace.getData()))
+		self.assertNotIn('FullControl', scoped['AccessMask'])
+		self.assertIn('ReadProperty', scoped['AccessMask'])
+
+		ace['Ace']['Flags'] = 0
+		ace['Ace']['ObjectType'] = b''
+		unscoped = enum.parseACE(ldaptypes.ACE(data=ace.getData()))
+		self.assertEqual(unscoped['AccessMask'], ['FullControl', 'Synchronize'])
+
+	def test_acl_search_base_preserves_the_original_distinguished_name(self):
+		search_base = r'OU=Office\, East (HQ),DC=example,DC=test'
+		args = powerview_arg_parse(['Get-DomainObjectAcl', '-SearchBase', search_base])
+		self.assertEqual(args.searchbase, search_base)
 
 	def test_unsupported_ace_returns_diagnostic_without_losing_the_object(self):
 		ace = MagicMock()

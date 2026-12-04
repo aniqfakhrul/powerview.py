@@ -5,6 +5,7 @@ from ldap3.operation.search import compile_filter, parse_filter
 
 from powerview.lib.ldap3.filters import restore_filter_escape_decoding
 from powerview.utils.helpers import escape_filter_chars_except_asterisk, expand_identity_values, is_dn, parse_identity_list
+from powerview.utils.parsers import powerview_arg_parse
 
 
 def assertion_bytes(search_filter):
@@ -44,3 +45,11 @@ class EscapedDNTests(unittest.TestCase):
         dn = r'CN=Doe\, Jane,DC=example,DC=test'
         with patch('powerview.utils.helpers.read_file', return_value=f'{dn}\nalice,bob\n'):
             self.assertEqual(expand_identity_values('@names.txt'), [dn, 'alice', 'bob'])
+
+    def test_search_base_is_not_filter_escaped(self):
+        search_base = r'OU=Office\, East (HQ),DC=example,DC=test'
+        for command in (['Get-DomainObject'], ['Get-DomainUser'], ['Get-DomainDNSZone'], ['Invoke-ASREPRoast'],
+                        ['Enable-ADAccount', '-Identity', 'target'], ['Remove-DomainObject', '-Identity', 'target']):
+            with self.subTest(command=command[0]):
+                args = powerview_arg_parse(command + ['-SearchBase', search_base])
+                self.assertEqual(args.searchbase, search_base)

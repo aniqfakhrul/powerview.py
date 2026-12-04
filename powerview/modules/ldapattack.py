@@ -1278,26 +1278,24 @@ class ACLEnum:
 			
 			parsed_ace['ACEFlags'] = _ace_flags
 			parsed_ace['ACEFlagsValue'] = ace['AceFlags']
-			parsed_ace['AccessMaskValue'] = ace['Ace']['Mask']['Mask']
+			access_mask = ace['Ace']['Mask']['Mask']
+			parsed_ace['AccessMaskValue'] = access_mask
 			parsed_ace['RawSecurityIdentifier'] = sid
 			
 			if ace['TypeName'] in ["ACCESS_ALLOWED_ACE", "ACCESS_DENIED_ACE"]:
-				parsed_ace['ActiveDirectoryRights'] = self.parsePerms(ace["Ace"]["Mask"]["Mask"])
-				parsed_ace['AccessMask'] = self.parsePerms(ace['Ace']['Mask']['Mask'])
+				rights = self.parsePerms(access_mask)
+				parsed_ace['ActiveDirectoryRights'] = rights.copy()
+				parsed_ace['AccessMask'] = rights
 				parsed_ace['InheritanceType'] = "None"
-				parsed_ace['SecurityIdentifier'], granted_via = self.resolve_trustee(sid)
-				if granted_via:
-					parsed_ace['GrantedVia'] = granted_via
-			
-			elif ace['TypeName'] in ["ACCESS_ALLOWED_OBJECT_ACE", "ACCESS_DENIED_OBJECT_ACE"]:
-				_access_mask_flags = [FLAG.name for FLAG in ALLOWED_OBJECT_ACE_MASK_FLAGS if ace['Ace']['Mask'].hasPriv(FLAG.value)]
-				parsed_ace['AccessMask'] = _access_mask_flags
+			else:
+				object_scoped = bool(ace['Ace']['ObjectTypeLen'])
+				parsed_ace['AccessMask'] = self.parsePerms(access_mask, object_ace=True, object_scoped=object_scoped)
 				
 				_object_flags = [FLAG.name for FLAG in OBJECT_ACE_FLAGS if ace['Ace'].hasFlag(FLAG.value)]
 				parsed_ace['ObjectAceFlags'] = _object_flags
 				parsed_ace['ObjectAceFlagsValue'] = ace['Ace']['Flags']
 				
-				if ace['Ace']['ObjectTypeLen'] != 0:
+				if object_scoped:
 					obj_type = bin_to_string(ace['Ace']['ObjectType']).lower()
 					parsed_ace['ObjectAceTypeGuid'] = obj_type
 					parsed_ace['ObjectAceType'] = self.__guids_map_dict.get(obj_type, "UNKNOWN (%s)" % obj_type)
@@ -1308,25 +1306,33 @@ class ACLEnum:
 				else:
 					parsed_ace['InheritanceType'] = None
 				
-				parsed_ace['SecurityIdentifier'], granted_via = self.resolve_trustee(sid)
-				if granted_via:
-					parsed_ace['GrantedVia'] = granted_via
+			parsed_ace['SecurityIdentifier'], granted_via = self.resolve_trustee(sid)
+			if granted_via:
+				parsed_ace['GrantedVia'] = granted_via
 		else:
 			LOG.debug("ACE Type (%s) unsupported for parsing yet, feel free to contribute" % ace['TypeName'])
 			parsed_ace = {'ACEType': ace['TypeName'], 'ACEFlags': _ace_flags, 'DEBUG': "ACE type not supported for parsing by dacleditor.py, feel free to contribute"}
 		
 		return parsed_ace
 
-	def parsePerms(self, fsr):
-		_perms = []
-		for PERM in SIMPLE_PERMISSIONS:
-			if (fsr & PERM.value) == PERM.value:
-				_perms.append(PERM.name)
-				fsr = fsr & ~PERM.value
-		for PERM in ACCESS_MASK:
-			if fsr & PERM.value:
-				_perms.append(PERM.name)
-		return _perms
+	def parsePerms(self, mask, *, object_ace=False, object_scoped=False):
+		permissions = []
+		combined = SIMPLE_PERMISSIONS
+		if object_ace:
+			combined = () if object_scoped else (SIMPLE_PERMISSIONS.FullControl,)
+		for permission in combined:
+			if (mask & permission.value) == permission.value:
+				permissions.append(permission.name)
+				mask &= ~permission.value
+
+		if object_ace:
+			for permission in ALLOWED_OBJECT_ACE_MASK_FLAGS:
+				if mask & permission.value:
+					permissions.append(permission.name)
+					mask &= ~permission.value
+
+		permissions.extend(permission.name for permission in ACCESS_MASK if mask & permission.value)
+		return permissions
 
 class ObjectOwner:
 	def __init__(self, entry):
