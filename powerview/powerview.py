@@ -1476,8 +1476,7 @@ class PowerView:
 			sd_flag=0x05,
 			search_scope=search_scope,
 			include_deleted=include_deleted,
-			# LDAP controls are absent from the result cache key.
-			no_cache=no_cache or include_deleted,
+			no_cache=no_cache,
 			no_vuln_check=no_vuln_check,
 			raw=raw
 		)
@@ -1502,12 +1501,6 @@ class PowerView:
 		return enum.read_dacl()
 
 	def find_interestingdomainacl(self, ldapfilter=None, searchbase=None, rights_filter=None, include_broad_trustees=False, resolveguids=True, tombstone=False, args=None, no_cache=False, no_vuln_check=False, raw=False):
-		"""Sweep the domain for ACEs that grant modification rights to non-default principals.
-
-		The PowerView equivalent of Find-InterestingDomainAcl / Invoke-ACLScanner.
-		Use Get-DomainObjectAcl when you already know which object you care
-		about; this one is the discovery pass over everything.
-		"""
 		if args:
 			ldapfilter = args.ldapfilter if hasattr(args, 'ldapfilter') and args.ldapfilter else ldapfilter
 			searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else searchbase

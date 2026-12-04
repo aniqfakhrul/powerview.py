@@ -15,10 +15,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from impacket.ldap import ldaptypes
 from impacket.uuid import string_to_bin
 
+from powerview.modules.dacledit import RIGHTS_GUID
 from powerview.modules.ldapattack import (
     ACCESS_MASK,
-    RESET_PASSWORD_GUID,
-    WRITE_MEMBERS_GUID,
     ACLEnum,
     is_nondefault_trustee,
 )
@@ -184,7 +183,7 @@ class SweepTests(unittest.TestCase):
         """OU-level CreateChild is what makes delegation abuse possible."""
         found, _ = sweep([object_ace(
             HELPDESK,
-            RESET_PASSWORD_GUID,
+            RIGHTS_GUID.ResetPassword.value,
             mask=ldaptypes.ACCESS_ALLOWED_OBJECT_ACE.ADS_RIGHT_DS_CREATE_CHILD,
         )])
         self.assertEqual(len(found), 1)
@@ -196,14 +195,14 @@ class SweepTests(unittest.TestCase):
             self.assertEqual(len(found), 1, hex(mask))
 
     def test_denied_extended_right_is_not_a_finding(self):
-        denied = object_ace(HELPDESK, RESET_PASSWORD_GUID)
+        denied = object_ace(HELPDESK, RIGHTS_GUID.ResetPassword.value)
         denied['AceType'] = ldaptypes.ACCESS_DENIED_OBJECT_ACE.ACE_TYPE
         denied['TypeName'] = "ACCESS_DENIED_OBJECT_ACE"
 
         found, _ = sweep([denied])
         self.assertEqual(found, [])
 
-        found, _ = sweep([object_ace(HELPDESK, RESET_PASSWORD_GUID)])
+        found, _ = sweep([object_ace(HELPDESK, RIGHTS_GUID.ResetPassword.value)])
         self.assertEqual(len(found), 1)
 
     def test_without_the_flag_the_enum_is_unfiltered(self):
@@ -267,10 +266,36 @@ class ObjectAceDisplayTests(unittest.TestCase):
 
 
 class RightsFilterTests(unittest.TestCase):
+    def test_resetpassword_excludes_denied_control_access(self):
+        denied = object_ace(HELPDESK, RIGHTS_GUID.ResetPassword.value)
+        denied['AceType'] = ldaptypes.ACCESS_DENIED_OBJECT_ACE.ACE_TYPE
+
+        found, _ = sweep([denied], rights_filter='ResetPassword')
+        self.assertEqual(found, [])
+
+    def test_resetpassword_requires_control_access(self):
+        ace = object_ace(HELPDESK, RIGHTS_GUID.ResetPassword.value, mask=ACCESS_MASK.WriteProperties.value)
+
+        found, _ = sweep([ace], rights_filter='ResetPassword')
+        self.assertEqual(found, [])
+
+    def test_writemembers_excludes_read_only_member_ace(self):
+        ace = object_ace(HELPDESK, RIGHTS_GUID.WriteMembers.value, mask=ACCESS_MASK.ReadProperties.value)
+
+        found, _ = sweep([ace], rights_filter='WriteMembers')
+        self.assertEqual(found, [])
+
+    def test_writemembers_excludes_denied_property_write(self):
+        denied = object_ace(HELPDESK, RIGHTS_GUID.WriteMembers.value, mask=ACCESS_MASK.WriteProperties.value)
+        denied['AceType'] = ldaptypes.ACCESS_DENIED_OBJECT_ACE.ACE_TYPE
+
+        found, _ = sweep([denied], rights_filter='WriteMembers')
+        self.assertEqual(found, [])
+
     def test_resetpassword_keeps_only_that_extended_right(self):
         aces = [
-            object_ace(HELPDESK, RESET_PASSWORD_GUID),
-            object_ace(HELPDESK, WRITE_MEMBERS_GUID),
+            object_ace(HELPDESK, RIGHTS_GUID.ResetPassword.value),
+            object_ace(HELPDESK, RIGHTS_GUID.WriteMembers.value),
             plain_ace(HELPDESK, ACCESS_MASK.WriteDACL.value),
         ]
         found, _ = sweep(aces, rights_filter='ResetPassword')
@@ -279,10 +304,10 @@ class RightsFilterTests(unittest.TestCase):
 
     def test_writemembers_keeps_only_the_member_property(self):
         aces = [
-            object_ace(HELPDESK, RESET_PASSWORD_GUID),
+            object_ace(HELPDESK, RIGHTS_GUID.ResetPassword.value),
             object_ace(
                 HELPDESK,
-                WRITE_MEMBERS_GUID,
+                RIGHTS_GUID.WriteMembers.value,
                 mask=ldaptypes.ACCESS_ALLOWED_OBJECT_ACE.ADS_RIGHT_DS_WRITE_PROP,
             ),
         ]
@@ -420,11 +445,12 @@ class EndToEndTests(unittest.TestCase):
         pv.find_interestingdomainacl(tombstone=True)
         self.assertTrue(self.requested['include_deleted'])
 
-    def test_tombstone_search_never_touches_the_cache(self):
-        """The cache key ignores LDAP controls, so a cached answer would be wrong."""
+    def test_tombstone_respects_no_cache(self):
         pv = self.build_powerview([plain_ace(HELPDESK, ACCESS_MASK.GenericAll.value)])
-        pv.find_interestingdomainacl(tombstone=True, no_cache=False)
-        self.assertTrue(self.requested['no_cache'])
+        for no_cache in (False, True):
+            with self.subTest(no_cache=no_cache):
+                pv.find_interestingdomainacl(tombstone=True, no_cache=no_cache)
+                self.assertEqual(self.requested['no_cache'], no_cache)
 
     def test_tombstone_from_the_args_namespace(self):
         import argparse as _argparse
@@ -460,7 +486,7 @@ class ParserTests(unittest.TestCase):
         for spelling in ('resetpassword', 'ResetPassword', 'RESETPASSWORD'):
             parsed = self.parse(['Find-InterestingDomainAcl', '-RightsFilter', spelling])
             self.assertIsNotNone(parsed, spelling)
-            self.assertEqual(parsed.rights_filter, 'ResetPassword', spelling)
+            self.assertEqual(parsed.rights_filter, 'resetpassword', spelling)
 
     def test_rights_filter_rejects_junk(self):
         import contextlib

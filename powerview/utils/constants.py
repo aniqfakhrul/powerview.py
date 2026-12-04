@@ -1,7 +1,8 @@
 import enum
+import re
 
 from impacket.structure import Structure
-from impacket.ldap.ldaptypes import LDAP_SID
+from impacket.ldap.ldaptypes import ACCESS_MASK as LDAP_ACCESS_MASK, LDAP_SID
 
 class IntFlag(enum.IntFlag):
 	@staticmethod
@@ -558,10 +559,27 @@ class ACTIVE_DIRECTORY_RIGHTS(IntFlag):
 				filtered_members.append(member)
 		return members
 
+MODIFY_ACCESS_MASK = (
+	LDAP_ACCESS_MASK.GENERIC_ALL
+	| LDAP_ACCESS_MASK.GENERIC_WRITE
+	| ACTIVE_DIRECTORY_RIGHTS.WRITE_OWNER.value
+	| ACTIVE_DIRECTORY_RIGHTS.WRITE_DACL.value
+	| ACTIVE_DIRECTORY_RIGHTS.WRITE_PROPERTY.value
+	| ACTIVE_DIRECTORY_RIGHTS.SELF.value
+	| ACTIVE_DIRECTORY_RIGHTS.DELETE.value
+	| ACTIVE_DIRECTORY_RIGHTS.DELETE_TREE.value
+	| ACTIVE_DIRECTORY_RIGHTS.CREATE_CHILD.value
+	| ACTIVE_DIRECTORY_RIGHTS.DELETE_CHILD.value
+)
+
 # GPO
 LINK_ENABLED = 0
 LINK_DISABLED = 1
 ENFORCED = 3
+
+NON_DEFAULT_RID_REGEX = re.compile(r"^S-1-5-21-[\d-]+-[1-9]\d{3,}$")
+BROAD_TRUSTEE_SIDS = frozenset({"S-1-1-0", "S-1-5-7", "S-1-5-11", "S-1-5-32-545", "S-1-5-32-546"})
+BROAD_TRUSTEE_RIDS = frozenset({513, 514, 515})
 
 # Universal SIDs
 WELL_KNOWN_SIDS = {
