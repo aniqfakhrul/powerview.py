@@ -6,7 +6,7 @@ from ldap3 import MODIFY_ADD, MODIFY_REPLACE
 
 from powerview.lib.adws.encoder.records.datatypes import MultiByteInt31, Utf8String
 from powerview.lib.adws.operation.add import add_operation
-from powerview.lib.adws.operation.search import search_operation
+from powerview.lib.adws.operation.search import search_operation, search_pull_response_to_dict
 from powerview.lib.adws.operation.modify import modify_operation
 from powerview.lib.adws.templates import NAMESPACES
 
@@ -59,3 +59,30 @@ class BinaryEncodingTests(unittest.TestCase):
         self.assertEqual(values[1].text, 'Example')
         self.assertEqual(base64.b64decode(values[2].text), binary)
         self.assertEqual(values[2].get('{http://www.w3.org/2001/XMLSchema-instance}type'), 'xsd:base64Binary')
+
+
+class SearchPullResponseTests(unittest.TestCase):
+    PULL = (
+        '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"'
+        ' xmlns:wsen="http://schemas.xmlsoap.org/ws/2004/09/enumeration"'
+        ' xmlns:ad="http://schemas.microsoft.com/2008/1/ActiveDirectory"'
+        ' xmlns:addata="http://schemas.microsoft.com/2008/1/ActiveDirectory/Data"'
+        ' xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><s:Body><wsen:PullResponse><wsen:Items>'
+        '<addata:group><addata:sAMAccountName LdapSyntax="UnicodeString"><ad:value xsi:type="xsd:string">Empty</ad:value></addata:sAMAccountName>'
+        '<ad:distinguishedName><ad:value xsi:type="xsd:string">CN=Empty,DC=example,DC=test</ad:value></ad:distinguishedName></addata:group>'
+        '<addata:group><addata:sAMAccountName LdapSyntax="UnicodeString"><ad:value xsi:type="xsd:string">Full</ad:value></addata:sAMAccountName>'
+        '<addata:member LdapSyntax="DN"><ad:value xsi:type="xsd:string">CN=a,DC=example,DC=test</ad:value></addata:member>'
+        '<ad:distinguishedName><ad:value xsi:type="xsd:string">CN=Full,DC=example,DC=test</ad:value></ad:distinguishedName></addata:group>'
+        '</wsen:Items><wsen:EndOfSequence/></wsen:PullResponse></s:Body></s:Envelope>'
+    )
+
+    def test_requested_attribute_missing_from_the_reply_is_an_empty_list_like_ldap(self):
+        entries = search_pull_response_to_dict(self.PULL, ['sAMAccountName', 'Member'])['entries']
+        empty, full = entries
+        self.assertEqual(empty['attributes']['member'], [])
+        self.assertEqual(empty['attributes']['sAMAccountName'], 'Empty')
+        self.assertEqual(full['attributes']['member'], 'CN=a,DC=example,DC=test')
+
+    def test_wildcard_request_does_not_invent_attributes(self):
+        entries = search_pull_response_to_dict(self.PULL, ['*'])['entries']
+        self.assertNotIn('member', entries[0]['attributes'])
