@@ -576,6 +576,41 @@ class ReconnectTests(unittest.TestCase):
             'krbtgt/CHILD.EXAMPLE.TEST@CHILD.EXAMPLE.TEST', 'ldap/dc.example.test@EXAMPLE.TEST',
         })
 
+    def test_kerberos_netbios_domain_binds_as_the_realm_the_kdc_issued(self):
+        from impacket.krb5.asn1 import AS_REP, seq_set
+        from impacket.krb5.types import Principal
+        from pyasn1.codec.der import encoder
+
+        rep = AS_REP()
+        rep['pvno'], rep['msg-type'], rep['crealm'] = 5, 11, 'EXAMPLE.TEST'
+        seq_set(rep, 'cname', Principal('alice', type=1).components_to_asn1)
+        rep['ticket']['tkt-vno'], rep['ticket']['realm'] = 5, 'EXAMPLE.TEST'
+        seq_set(rep['ticket'], 'sname', Principal('krbtgt/EXAMPLE.TEST', type=2).components_to_asn1)
+        for part in (rep['ticket']['enc-part'], rep['enc-part']):
+            part['etype'], part['cipher'] = 18, b'x'
+
+        args = parse('-k', '-q', 'Get-Domain')
+        args.domain, args.username, args.password = 'EXAMPLE', 'alice', 'secret'
+        conn = CONNECTION(args)
+        self.addCleanup(conn.close)
+        conn.set_ldap_address('dc.example.test')
+        server = MagicMock(ssl=True)
+        server.info.other = {'defaultNamingContext': ['DC=example,DC=test']}
+        with (
+            patch.dict('os.environ', clear=False) as env,
+            patch('impacket.krb5.kerberosv5.getKerberosTGT', return_value=(encoder.encode(rep), None, None, None)),
+            patch('impacket.krb5.kerberosv5.getKerberosTGS', return_value=(b'tgs', None, None, None)) as tgs,
+            patch('impacket.krb5.ccache.CCache') as ccache_cls,
+            patch('tempfile.NamedTemporaryFile'),
+            patch.object(ldap3, 'Server', return_value=server),
+            patch.object(conn, '_new_ldap3_connection') as ldap,
+        ):
+            env.pop('KRB5CCNAME', None)
+            ccache_cls.return_value.getCredential.return_value = None
+            conn.init_ldap_session()
+        self.assertEqual(ldap.call_args.kwargs['user'], 'alice@EXAMPLE.TEST')
+        self.assertEqual(tgs.call_args.args[1], 'EXAMPLE.TEST')
+
     def test_kerberos_sessions_reconnect_fresh_instead_of_rebinding(self):
         from powerview.lib.krb5.gss import SecurityContext
         from powerview.lib.ldap3.sasl import SaslSocket

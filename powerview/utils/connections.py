@@ -1803,6 +1803,16 @@ class CONNECTION:
 			
 			return self.ldap_server, self.ldap_session
 
+	@staticmethod
+	def _tgt_realm(tgt):
+		from impacket.krb5.asn1 import AS_REP
+		from pyasn1.codec.der import decoder
+		from pyasn1.error import PyAsn1Error
+		try:
+			return str(decoder.decode(tgt['KDC_REP'], asn1Spec=AS_REP())[0]['crealm'])
+		except (PyAsn1Error, KeyError, TypeError):
+			return None
+
 	def patch_spn(self, creds, principal):
 		from impacket.krb5.ccache import Credential, CountedOctetString
 		from impacket.krb5.types import Principal
@@ -1929,6 +1939,17 @@ class CONNECTION:
 					'sessionKey': sessionKey
 				}
 			
+			if self.TGT is not None and '.' not in domain:
+				# A NetBIOS domain is not a Kerberos realm: use the realm the KDC issued the TGT for,
+				# otherwise the ldap3 user does not match the principal in the credential cache.
+				realm = self._tgt_realm(self.TGT)
+				if realm:
+					if (service_domain or '').casefold() == domain.casefold():
+						service_domain = realm
+					if (kdc_domain or '').casefold() == domain.casefold():
+						kdc_domain = realm
+					domain = realm
+
 			if self.TGT is not None and self.TGS is None:
 				serverName = Principal(f'ldap/{target.lower()}', type=constants.PrincipalNameType.NT_SRV_INST.value)
 				tgs, cipher, oldSessionKey, sessionKey = getKerberosTGS(serverName, kdc_domain or domain, kdcHost, self.TGT['KDC_REP'], self.TGT['cipher'], self.TGT['sessionKey'])
