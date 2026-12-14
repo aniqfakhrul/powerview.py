@@ -1,14 +1,40 @@
 #!/usr/bin/env python3
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from powerview.utils.session import session_lock, recover_interrupted_session
+import os
 import sys
+
+
+@contextmanager
+def _readline_terminfo():
+    # The Linux gnureadline wheel reads terminfo on import. Its bundled
+    # libtinfo omits Debian's base entries, so try them after its defaults.
+    fallback = '/lib/terminfo'
+    original = os.environ.get('TERMINFO_DIRS')
+    if (sys.platform != 'linux' or not os.path.isdir(fallback)
+            or fallback in (original or '').split(':')):
+        yield
+        return
+
+    paths = f'/etc/terminfo:/usr/share/terminfo:{fallback}'
+    os.environ['TERMINFO_DIRS'] = f'{original}:{paths}' if original else paths
+    try:
+        yield
+    finally:
+        if original is None:
+            del os.environ['TERMINFO_DIRS']
+        else:
+            os.environ['TERMINFO_DIRS'] = original
+
+
+sys.modules.pop('readline', None)
 try:
-    sys.modules.pop('readline', None)
-    import gnureadline as readline
-    sys.modules['readline'] = readline
+    with _readline_terminfo():
+        import gnureadline as readline
 except ImportError:
     import readline
-    sys.modules['readline'] = readline
+sys.modules['readline'] = readline
+
 from powerview.powerview import PowerView
 from powerview.utils.helpers import *
 from powerview.utils.constants import JSON_CAPABLE_MODULES
@@ -27,7 +53,6 @@ from powerview.utils.history import get_shell_history
 
 import ldap3
 import shlex
-import os
 
 def normalize_identity_value(value):
     if value is None:
