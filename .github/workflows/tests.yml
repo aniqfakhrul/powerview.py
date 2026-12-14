@@ -2,7 +2,9 @@ name: Tests
 
 on:
   push:
+    branches: [feat/explorer, main]
   pull_request:
+    branches: [feat/explorer, main]
 
 permissions:
   contents: read
