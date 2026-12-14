@@ -42,6 +42,7 @@ docs/evidence/
 .agents
 .claude
 CLAUDE.md
+AGENTS.md
 ref
 .playwright
 .github/agents
