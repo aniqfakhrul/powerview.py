@@ -894,7 +894,7 @@ class CONNECTION:
 		self.username = args.username
 		self.password = args.password
 		self.domain = args.domain
-		self.auth_domain = args.domain  # Preserved for RPC auth (self.domain may change to DC's domain after bind)
+		self.auth_domain = args.domain  # self.domain follows the DC's naming context after bind
 		self.lmhash = args.lmhash
 		self.nthash = args.nthash
 		self.use_kerberos = args.use_kerberos
@@ -1021,6 +1021,7 @@ class CONNECTION:
 		except Exception:
 			pass
 		self.domain, self.username, self.password = domain, username, password
+		self.auth_domain = domain
 		self.lmhash, self.nthash, self.hashes = lmhash, nthash, f'{lmhash}:{nthash}' if nthash else None
 		self.use_kerberos, self.do_certificate, self.auth_method = False, False, ldap3.NTLM
 		self.auth_aes_key, self.TGT, self.TGS = None, None, None
@@ -1049,6 +1050,7 @@ class CONNECTION:
 		
 		def connection_factory():
 			new_conn = CONNECTION(self.args, _is_child=True)
+			new_conn.auth_domain = self._bind_domain()
 			new_conn.username = self.username
 			new_conn.password = self.password
 			new_conn.lmhash = self.lmhash
@@ -1223,6 +1225,16 @@ class CONNECTION:
 
 	def set_domain(self, domain):
 		self.domain = domain.lower()
+
+	def _bind_domain(self):
+		auth_domain = getattr(self, 'auth_domain', None) or self.domain
+		# Only the original connection can expand a short Kerberos realm for its children.
+		if (self.use_kerberos and auth_domain and '.' not in auth_domain
+				and not getattr(self, 'targetDomain', None) and self.domain and is_valid_fqdn(self.domain)):
+			flatname = getattr(self, 'flatname', None) or self.domain.partition('.')[0]
+			if auth_domain.casefold() == flatname.casefold():
+				return self.domain
+		return auth_domain
 
 	def get_domain(self):
 		info = self.get_server_info()
@@ -1579,14 +1591,16 @@ class CONNECTION:
 					target = self.ldap_address
 				if not self.domain and target is not None and is_valid_fqdn(target):
 					self.domain = ".".join(target.split(".")[1:]) if "." in target else target
-				# Extract username from ccache when no explicit identity provided
-				if not self.username and self.no_pass:
+				# Fill in missing parts of the client identity from the ccache.
+				if self.no_pass and (not self.username or not self.auth_domain):
 					try:
 						from impacket.krb5.ccache import CCache
 						ccache = CCache.loadFile(os.environ['KRB5CCNAME'])
-						if len(ccache.principal.components) > 0:
+						if not self.username and len(ccache.principal.components) > 0:
 							self.username = ccache.principal.components[0]['data'].decode('utf-8')
 							logging.debug(f"Username retrieved from CCache: {self.username}")
+						if not self.auth_domain:
+							self.auth_domain = ccache.principal.realm['data'].decode('utf-8')
 					except Exception:
 						pass
 			except Exception as e:
@@ -1690,9 +1704,10 @@ class CONNECTION:
 		def _bind(tls=None):
 			if _anonymous:
 				return self.init_ldap_anonymous(target, tls)
+			auth_domain = self._bind_domain()
 			if self.use_kerberos:
-				return self.init_ldap_kerberos(target, tls, self.domain, self.username, self.password, self.lmhash, self.nthash, self.auth_aes_key, self.kdcHost)
-			return self.init_ldap_connection(target, tls, self.domain, self.username, self.password, self.lmhash, self.nthash, auth_aes_key=self.auth_aes_key, auth_method=self.auth_method)
+				return self.init_ldap_kerberos(target, tls, auth_domain, self.username, self.password, self.lmhash, self.nthash, self.auth_aes_key, self.kdcHost)
+			return self.init_ldap_connection(target, tls, auth_domain, self.username, self.password, self.lmhash, self.nthash, auth_aes_key=self.auth_aes_key, auth_method=self.auth_method)
 
 		if self.use_ldaps is True or self.use_gc_ldaps is True:
 			try:
@@ -1742,7 +1757,7 @@ class CONNECTION:
 		if self.use_kerberos and is_ipaddress(target):
 			target = self.get_alt_server_info().get('dnsHostName', [target])[0]
 		self.ldap_server, self.ldap_session = self.init_adws_connection(
-			target, self.domain, self.username, self.password, self.lmhash, self.nthash,
+			target, self._bind_domain(), self.username, self.password, self.lmhash, self.nthash,
 			aesKey=self.auth_aes_key or '', kdcHost=self.kdcHost,
 			use_kerberos=self.use_kerberos, no_pass=self.no_pass,
 		)
@@ -1788,6 +1803,16 @@ class CONNECTION:
 			
 			return self.ldap_server, self.ldap_session
 
+	@staticmethod
+	def _tgt_realm(tgt):
+		from impacket.krb5.asn1 import AS_REP
+		from pyasn1.codec.der import decoder
+		from pyasn1.error import PyAsn1Error
+		try:
+			return str(decoder.decode(tgt['KDC_REP'], asn1Spec=AS_REP())[0]['crealm'])
+		except (PyAsn1Error, KeyError, TypeError):
+			return None
+
 	def patch_spn(self, creds, principal):
 		from impacket.krb5.ccache import Credential, CountedOctetString
 		from impacket.krb5.types import Principal
@@ -1803,7 +1828,7 @@ class CONNECTION:
 		decoded_st = decoder.decode(tgs['KDC_REP'], asn1Spec=TGS_REP())[0]
 		decoded_st['ticket']['sname']['name-string'][0] = 'ldap'
 		decoded_st['ticket']['sname']['name-string'][1] = self.ldap_address.lower()
-		decoded_st['ticket']['realm'] = self.domain.upper()
+		decoded_st['ticket']['realm'] = principal.rsplit('@', 1)[1]
 
 		new_creds = Credential(data=creds.getData())
 		new_creds.ticket = CountedOctetString()
@@ -1850,6 +1875,12 @@ class CONNECTION:
 
 		ldap_server = ldap3.Server(**ldap_server_kwargs)
 
+		kdc_domain = getattr(self, 'domain', None)
+		# Before the first bind, use the requested domain if the DC resolved under it.
+		# -Server can also be a hostname, which is not a realm.
+		service_domain = getattr(self, 'targetDomain', None)
+		if not service_domain or not target.lower().endswith(f'.{service_domain}'):
+			service_domain = kdc_domain or domain
 		ccache = None
 		try:
 			ccache_name = os.getenv('KRB5CCNAME')
@@ -1859,11 +1890,12 @@ class CONNECTION:
 			ccache = CCache.loadFile(ccache_name)
 			if domain is None or domain == '':
 				domain = ccache.principal.realm['data'].decode('utf-8')
+				service_domain = service_domain or domain
 			if username is None or username == '':
 				username = ccache.principal.components[0]['data'].decode('utf-8')
 
 			krbtgt_principal = f'krbtgt/{domain.upper()}@{domain.upper()}'
-			ldap_principal = f'ldap/{target.lower()}@{domain.upper()}'
+			ldap_principal = f'ldap/{target.lower()}@{service_domain.upper()}'
 			krbtgt_creds = ccache.getCredential(krbtgt_principal, anySPN=True)
 			ldap_creds = ccache.getCredential(ldap_principal, anySPN=True)
 			if krbtgt_creds is not None:
@@ -1907,9 +1939,20 @@ class CONNECTION:
 					'sessionKey': sessionKey
 				}
 			
+			if self.TGT is not None and '.' not in domain:
+				# A NetBIOS domain is not a Kerberos realm: use the realm the KDC issued the TGT for,
+				# otherwise the ldap3 user does not match the principal in the credential cache.
+				realm = self._tgt_realm(self.TGT)
+				if realm:
+					if (service_domain or '').casefold() == domain.casefold():
+						service_domain = realm
+					if (kdc_domain or '').casefold() == domain.casefold():
+						kdc_domain = realm
+					domain = realm
+
 			if self.TGT is not None and self.TGS is None:
 				serverName = Principal(f'ldap/{target.lower()}', type=constants.PrincipalNameType.NT_SRV_INST.value)
-				tgs, cipher, oldSessionKey, sessionKey = getKerberosTGS(serverName, domain, kdcHost, self.TGT['KDC_REP'], self.TGT['cipher'], self.TGT['sessionKey'])
+				tgs, cipher, oldSessionKey, sessionKey = getKerberosTGS(serverName, kdc_domain or domain, kdcHost, self.TGT['KDC_REP'], self.TGT['cipher'], self.TGT['sessionKey'])
 				self.TGS = {
 					'KDC_REP': tgs,
 					'cipher': cipher,
@@ -1926,7 +1969,7 @@ class CONNECTION:
 			elif self.TGT and 'oldSessionKey' in self.TGT and 'sessionKey' in self.TGT:
 				ccache.fromTGT(self.TGT['KDC_REP'], self.TGT['oldSessionKey'], self.TGT['sessionKey'])
 
-		principal = f'ldap/{target.lower()}@{domain.upper()}'
+		principal = f'ldap/{target.lower()}@{service_domain.upper()}'
 		creds = ccache.getCredential(principal, anySPN=False)
 		if creds:
 			creds_server_lower = creds['server'].prettyPrint().lower().decode('utf-8')

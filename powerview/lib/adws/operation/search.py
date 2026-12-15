@@ -261,6 +261,16 @@ def search_pull_response_to_dict(xml_string, attributes=None):
                         else raw_values
                     )
 
+        # ADWS omits attributes the object has no value for; LDAP reports them
+        # as empty lists, which callers iterate (e.g. member of an empty group).
+        if attributes_lower:
+            present = {name.lower() for name in attributes_dict}
+            for requested in attributes:
+                if requested.lower() not in present:
+                    attributes_dict[requested] = []
+                    raw_attributes_dict[requested] = []
+                    present.add(requested.lower())
+
         if entry_dn is None:
             if 'distinguishedName' in attributes_dict:
                 entry_dn = attributes_dict['distinguishedName']

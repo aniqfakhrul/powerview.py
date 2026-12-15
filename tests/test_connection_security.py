@@ -247,6 +247,22 @@ class LdapsTlsTests(unittest.TestCase):
         self.assertEqual((first.version, retry.version, plain), (ssl.PROTOCOL_TLS_CLIENT, ssl.PROTOCOL_TLSv1, None))
         self.assertTrue(conn.use_ldap)
 
+    def test_kerberos_reconnect_expands_only_a_matching_short_domain(self):
+        for domain, target, expected in (
+            ('EXAMPLE', None, 'example.test'),
+            ('OTHER', None, 'OTHER'),
+            ('EXAMPLE', 'example.test', 'EXAMPLE'),
+        ):
+            conn = self.make_session_conn()
+            conn.use_kerberos = True
+            conn.ldap_address = 'dc.example.test'
+            conn.domain = conn.auth_domain = domain
+            conn.targetDomain = target
+            conn.init_ldap_kerberos = MagicMock(return_value=self.bound())
+            conn.init_ldap_session()
+            conn.init_ldap_session()
+            self.assertEqual([call.args[2] for call in conn.init_ldap_kerberos.call_args_list], [domain, expected])
+
 
 class FakeSession:
     def __init__(self, kwargs, error=None):
@@ -495,6 +511,106 @@ class SpnegoNtlmSealTests(unittest.TestCase):
 
 
 class ReconnectTests(unittest.TestCase):
+    def test_cross_domain_adws_reconnect_keeps_the_credential_domain(self):
+        server = MagicMock()
+        server.info.other = {'defaultNamingContext': ['DC=parent,DC=test']}
+        for flags in ((), ('-k',)):
+            conn = CONNECTION(parse('--use-adws', *flags, '-q', 'Get-Domain'))
+            self.addCleanup(conn.close)
+            conn.set_ldap_address('dc.parent.test')
+            with patch.object(conn, 'init_adws_connection', return_value=(server, MagicMock())) as bind:
+                conn.init_ldap_session()
+                conn.init_ldap_session()
+            self.assertEqual(conn.domain, 'parent.test')
+            self.assertEqual([call.args[:2] for call in bind.call_args_list], [('dc.parent.test', 'example.test')] * 2)
+
+    def test_cross_domain_retry_keeps_the_credential_domain(self):
+        args = parse('--use-ldap', '-q', 'Get-Domain')
+        args.domain = 'child.example.test'
+        conn = CONNECTION(args)
+        self.addCleanup(conn.close)
+        server = MagicMock(ssl=False)
+        server.info.other = {'defaultNamingContext': ['DC=example,DC=test']}
+        first, retry = MagicMock(bound=True), MagicMock(bound=True)
+        for session in (first, retry):
+            session.extend.standard.who_am_i.return_value = r'u:CHILD\alice'
+        first.is_connection_alive.return_value = False
+        retry.is_connection_alive.return_value = True
+        with (
+            patch('powerview.utils.connections.get_principal_dc_address', return_value='dc.example.test'),
+            patch.object(ldap3, 'Server', return_value=server),
+            patch.object(CONNECTION, '_new_ldap3_connection', side_effect=[first, retry]) as ldap,
+            patch.object(CONNECTION, '_ntlm_bind', return_value=True),
+        ):
+            trusted = conn.get_domain_connection('example.test')
+        self.assertEqual(trusted.domain, 'example.test')
+        self.assertEqual([call.kwargs['user'] for call in ldap.call_args_list], [r'child.example.test\alice'] * 2)
+
+    def test_kerberos_reconnect_keeps_the_client_and_service_realms_separate(self):
+        args = parse('-k', '--no-pass', '-q', 'Get-Domain')
+        args.domain = args.username = args.password = ''
+        conn = CONNECTION(args)
+        self.addCleanup(conn.close)
+        conn.set_domain('child.example.test')
+        conn.set_targetDomain('example.test')
+        conn.set_ldap_address('dc.example.test')
+        conn.TGS = MagicMock()
+        server = MagicMock(ssl=True)
+        server.info.other = {'defaultNamingContext': ['DC=example,DC=test']}
+        with (
+            patch.dict('os.environ', {'KRB5CCNAME': 'dummy'}),
+            patch('impacket.krb5.ccache.CCache.loadFile') as load,
+            patch('tempfile.NamedTemporaryFile'),
+            patch.object(ldap3, 'Server', return_value=server),
+            patch.object(conn, '_new_ldap3_connection') as ldap,
+        ):
+            cache = load.return_value
+            cache.principal.components = [{'data': b'alice'}]
+            cache.principal.realm = {'data': b'CHILD.EXAMPLE.TEST'}
+            cache.getCredential.return_value = None
+            ldap.return_value.extend.standard.who_am_i.return_value = r'u:CHILD\alice'
+            conn.init_ldap_session()
+            conn.init_ldap_session()
+        self.assertEqual([call.kwargs['user'] for call in ldap.call_args_list], ['alice@CHILD.EXAMPLE.TEST'] * 2)
+        self.assertEqual({call.args[0] for call in cache.getCredential.call_args_list}, {
+            'krbtgt/CHILD.EXAMPLE.TEST@CHILD.EXAMPLE.TEST', 'ldap/dc.example.test@EXAMPLE.TEST',
+        })
+
+    def test_kerberos_netbios_domain_binds_as_the_realm_the_kdc_issued(self):
+        from impacket.krb5.asn1 import AS_REP, seq_set
+        from impacket.krb5.types import Principal
+        from pyasn1.codec.der import encoder
+
+        rep = AS_REP()
+        rep['pvno'], rep['msg-type'], rep['crealm'] = 5, 11, 'EXAMPLE.TEST'
+        seq_set(rep, 'cname', Principal('alice', type=1).components_to_asn1)
+        rep['ticket']['tkt-vno'], rep['ticket']['realm'] = 5, 'EXAMPLE.TEST'
+        seq_set(rep['ticket'], 'sname', Principal('krbtgt/EXAMPLE.TEST', type=2).components_to_asn1)
+        for part in (rep['ticket']['enc-part'], rep['enc-part']):
+            part['etype'], part['cipher'] = 18, b'x'
+
+        args = parse('-k', '-q', 'Get-Domain')
+        args.domain, args.username, args.password = 'EXAMPLE', 'alice', 'secret'
+        conn = CONNECTION(args)
+        self.addCleanup(conn.close)
+        conn.set_ldap_address('dc.example.test')
+        server = MagicMock(ssl=True)
+        server.info.other = {'defaultNamingContext': ['DC=example,DC=test']}
+        with (
+            patch.dict('os.environ', clear=False) as env,
+            patch('impacket.krb5.kerberosv5.getKerberosTGT', return_value=(encoder.encode(rep), None, None, None)),
+            patch('impacket.krb5.kerberosv5.getKerberosTGS', return_value=(b'tgs', None, None, None)) as tgs,
+            patch('impacket.krb5.ccache.CCache') as ccache_cls,
+            patch('tempfile.NamedTemporaryFile'),
+            patch.object(ldap3, 'Server', return_value=server),
+            patch.object(conn, '_new_ldap3_connection') as ldap,
+        ):
+            env.pop('KRB5CCNAME', None)
+            ccache_cls.return_value.getCredential.return_value = None
+            conn.init_ldap_session()
+        self.assertEqual(ldap.call_args.kwargs['user'], 'alice@EXAMPLE.TEST')
+        self.assertEqual(tgs.call_args.args[1], 'EXAMPLE.TEST')
+
     def test_kerberos_sessions_reconnect_fresh_instead_of_rebinding(self):
         from powerview.lib.krb5.gss import SecurityContext
         from powerview.lib.ldap3.sasl import SaslSocket
@@ -572,6 +688,7 @@ class SwitchIdentityTests(unittest.TestCase):
         self.assertIs(conn.ldap_session, new_session)
         old.unbind.assert_called_once()
         self.assertEqual((conn.username, conn.password, conn.nthash), ('bob', '', '11' * 16))
+        self.assertEqual(conn.auth_domain, 'example.test')
         self.assertEqual((conn.use_kerberos, conn.do_certificate, conn.auth_method), (False, False, ldap3.NTLM))
         self.assertEqual((conn.TGT, conn.TGS, conn.auth_aes_key), (None, None, None))
 
