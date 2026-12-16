@@ -1594,11 +1594,11 @@ class PowerView:
 			if hasattr(args, 'disabled') and args.disabled:
 				logging.debug("[Get-DomainComputer] Searching for disabled computer")
 				ldap_filter += '(userAccountControl:1.2.840.113556.1.4.803:=2)'
-			if hasattr(args, 'workstation') and args.workstation:
-				logging.debug("[Get-DomainComputer] Searching for workstation")
+			if hasattr(args, 'wks') and args.wks:
+				logging.debug("[Get-DomainComputer] Searching for workstations")
 				ldap_filter += '(&(operatingSystem=*)(!(operatingSystem=*Server*)))'
-			if hasattr(args, 'notworkstation') and args.notworkstation:
-				logging.debug("[Get-DomainComputer] Searching for not workstation")
+			if hasattr(args, 'srvs') and args.srvs:
+				logging.debug("[Get-DomainComputer] Searching for servers")
 				ldap_filter += '(&(operatingSystem=*)(operatingSystem=*Server*))'
 			if hasattr(args, 'obsolete') and args.obsolete:
 				logging.debug("[Get-DomainComputer] Searching for obsolete computer")

@@ -92,7 +92,7 @@ computers[5].attributes.managedBy = ownerDN;
   assert.equal(query.searchbase, `OU=Servers,${rootDN}`);
   assert.equal(query.search_scope, 'LEVEL');
   assert.deepEqual(query.args, {
-    enabled: true, notworkstation: true, excludedcs: true, obsolete: true, spn: true,
+    enabled: true, srvs: true, excludedcs: true, obsolete: true, spn: true,
     unconstrained: true, trustedtoauth: true, rbcd: true, shadowcred: true, laps: true, pre2k: true,
     identity: 'WS-010', ldapfilter: '(operatingSystem=Windows*)',
   });

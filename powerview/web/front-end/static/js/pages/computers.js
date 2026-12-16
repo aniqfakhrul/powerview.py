@@ -13,8 +13,8 @@ const page = createGridPage({
     options: [
       ['enabled', 'Enabled computers'],
       ['disabled', 'Disabled computers'],
-      ['workstation', 'Workstations'],
-      ['notworkstation', 'Servers'],
+      ['wks', 'Workstations'],
+      ['srvs', 'Servers'],
       ['excludedcs', 'Exclude domain controllers'],
       ['obsolete', 'Obsolete operating systems'],
       ['spn', 'Has a service principal name'],
@@ -27,7 +27,7 @@ const page = createGridPage({
     ],
     exclusive: {
       enabled: 'disabled', disabled: 'enabled',
-      workstation: 'notworkstation', notworkstation: 'workstation',
+      wks: 'srvs', srvs: 'wks',
     },
     advancedFields: [['identity', 'Identity', 'Name, DNS host name, or SID']],
   },

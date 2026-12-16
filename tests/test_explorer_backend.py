@@ -185,8 +185,8 @@ class ExplorerBackendTests(unittest.TestCase):
         filters = {
             'enabled': '(!(userAccountControl:1.2.840.113556.1.4.803:=2))',
             'disabled': '(userAccountControl:1.2.840.113556.1.4.803:=2)',
-            'workstation': '(&(operatingSystem=*)(!(operatingSystem=*Server*)))',
-            'notworkstation': '(&(operatingSystem=*)(operatingSystem=*Server*))',
+            'wks': '(&(operatingSystem=*)(!(operatingSystem=*Server*)))',
+            'srvs': '(&(operatingSystem=*)(operatingSystem=*Server*))',
             'excludedcs': '(!(userAccountControl:1.2.840.113556.1.4.803:=8192))',
             'obsolete': '(operatingSystem=*Windows XP*)',
             'spn': '(servicePrincipalName=*)',
