@@ -602,6 +602,20 @@ class APIServer:
 			logging.error(f"SMB Reconnect: Failed to reconnect: {str(e)}")
 			return jsonify({'error': 'Failed to reconnect'}), 500
 
+	def _get_smb_client(self, host):
+		stored = self.smb_session_params.get(host.lower()) if host else None
+		if stored and any(stored.get(k) is not None for k in ('username', 'password', 'nthash', 'lmhash', 'aesKey', 'domain')):
+			return self.powerview.conn.init_smb_session(
+				stored.get('host') or host,
+				username=stored.get('username'),
+				password=stored.get('password'),
+				nthash=stored.get('nthash'),
+				lmhash=stored.get('lmhash'),
+				aesKey=stored.get('aesKey'),
+				domain=stored.get('domain'),
+			)
+		return self.powerview.conn.init_smb_session(host)
+
 	def handle_smb_disconnect(self):
 		try:
 			data = request.json
@@ -610,6 +624,10 @@ class APIServer:
 			if not computer:
 				return jsonify({'error': 'Computer name/IP is required'}), 400
 
+			stored = self.smb_session_params.pop(computer, None)
+			if stored and stored.get('host'):
+				self.smb_session_params.pop(stored['host'].lower(), None)
+				self.powerview.conn.remove_smb_connection(stored['host'])
 			self.powerview.conn.remove_smb_connection(computer)
 			return jsonify({'status': 'disconnected'})
 		except Exception as e:
@@ -625,7 +643,7 @@ class APIServer:
 				return jsonify({'error': 'Computer name/IP is required'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(host)
+				client = self._get_smb_client(host)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first'}), 400
 
@@ -659,7 +677,7 @@ class APIServer:
 				return jsonify({'error': 'Computer name/IP, share name, and share path are required'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(computer)
+				client = self._get_smb_client(computer)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first'}), 400
 
@@ -691,7 +709,7 @@ class APIServer:
 				return jsonify({'error': 'Computer name/IP and share name are required'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(computer)
+				client = self._get_smb_client(computer)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first'}), 400
 
@@ -721,7 +739,7 @@ class APIServer:
 				return jsonify({'error': 'Computer name/IP and share name are required'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(host)
+				client = self._get_smb_client(host)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first'}), 400
 			
@@ -764,7 +782,7 @@ class APIServer:
 				return jsonify({'error': 'Missing required parameters'}), 400
 				
 			try:
-				client = self.powerview.conn.init_smb_session(computer)
+				client = self._get_smb_client(computer)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first'}), 400
 
@@ -788,7 +806,7 @@ class APIServer:
 				return jsonify({'error': 'Computer name/IP, share name, and file path are required'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(host)
+				client = self._get_smb_client(host)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first'}), 400
 
@@ -835,7 +853,7 @@ class APIServer:
 				return jsonify({'error': 'Provide a file with a plain filename'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(computer)
+				client = self._get_smb_client(computer)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first'}), 400
 
@@ -863,7 +881,7 @@ class APIServer:
 				return jsonify({'error': 'Missing required parameters'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(computer)
+				client = self._get_smb_client(computer)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first'}), 400
 
@@ -889,7 +907,7 @@ class APIServer:
 				return jsonify({'error': 'Missing required parameters'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(computer)
+				client = self._get_smb_client(computer)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first'}), 400
 
@@ -917,7 +935,7 @@ class APIServer:
 				return jsonify({'error': 'Missing required parameters'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(computer)
+				client = self._get_smb_client(computer)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first'}), 400
 
@@ -945,7 +963,7 @@ class APIServer:
 				return jsonify({'error': 'Missing required parameters'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(computer)
+				client = self._get_smb_client(computer)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first'}), 400
 
@@ -1003,7 +1021,7 @@ class APIServer:
 				return jsonify({'error': 'Query is required or cred_hunt must be enabled'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(host)
+				client = self._get_smb_client(host)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first'}), 400
 
@@ -1330,7 +1348,7 @@ class APIServer:
 				return jsonify({'error': 'Computer and share are required'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(host)
+				client = self._get_smb_client(host)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first'}), 400
 
@@ -1464,7 +1482,7 @@ class APIServer:
 				return jsonify({'error': 'Missing required parameters'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(computer)
+				client = self._get_smb_client(computer)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first'}), 400
 
@@ -1538,7 +1556,7 @@ class APIServer:
 				return jsonify({'error': 'Invalid mask. Must be "fullcontrol", "modify", "readandexecute", "readandwrite", "read", or "write".'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(computer)
+				client = self._get_smb_client(computer)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first.'}), 400
 
@@ -1579,7 +1597,7 @@ class APIServer:
 				return jsonify({'error': 'Missing required parameters. Computer, share, path, and username are required.'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(computer)
+				client = self._get_smb_client(computer)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first.'}), 400
 
@@ -1625,7 +1643,7 @@ class APIServer:
 				return jsonify({'error': 'Invalid mask. Must be "fullcontrol", "modify", "readandexecute", "readandwrite", "read", or "write".'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(computer)
+				client = self._get_smb_client(computer)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first.'}), 400
 
@@ -1670,7 +1688,7 @@ class APIServer:
 				return jsonify({'error': 'Missing required parameters. Computer, share, and username are required.'}), 400
 
 			try:
-				client = self.powerview.conn.init_smb_session(computer)
+				client = self._get_smb_client(computer)
 			except Exception as e:
 				return jsonify({'error': 'No active SMB session. Please connect first.'}), 400
 

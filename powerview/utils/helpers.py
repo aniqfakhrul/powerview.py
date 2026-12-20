@@ -640,22 +640,29 @@ def get_principal_dc_address(domain, nameserver=None, dns_tcp=None, use_system_n
 		raise resolver.NXDOMAIN(f"Failed to resolve DC address for domain {domain}")
 	return answer
 
-def get_machine_name(domain, args=None):
-
+def get_machine_name(domain, args=None, timeout=10):
 	if args and args.ldap_address is not None and args.dc_ip is not None:
-		s = SMBConnection(args.ldap_address, args.dc_ip)
+		s = SMBConnection(args.ldap_address, args.dc_ip, myName='localhost', timeout=timeout)
 	else:
-		s = SMBConnection(domain, domain)
-	
+		s = SMBConnection(domain, domain, myName='localhost', timeout=timeout)
+
 	try:
-		s.login('', '')
-	except Exception:
-		if s.getServerName() == '':
-			raise Exception('Error while anonymous logging into %s' % domain)
-	else:
-		s.logoff()
-	
-	return "%s.%s" % (s.getServerName(), s.getServerDNSDomainName())
+		try:
+			s.login('', '')
+		except Exception:
+			if s.getServerName() == '':
+				raise Exception('Error while anonymous logging into %s' % domain)
+		else:
+			try:
+				s.logoff()
+			except Exception:
+				pass
+		return "%s.%s" % (s.getServerName(), s.getServerDNSDomainName())
+	finally:
+		try:
+			s.close()
+		except Exception:
+			pass
 
 
 def parse_identity(args):

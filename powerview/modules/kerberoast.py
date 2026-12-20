@@ -108,22 +108,28 @@ class GetUserSPNs:
 
     def getMachineName(self):
         if self.__kdcHost is not None and self.__targetDomain == self.__domain:
-            s = SMBConnection(self.__kdcHost, self.__kdcHost)
+            s = SMBConnection(self.__kdcHost, self.__kdcHost, myName='localhost', timeout=10)
         else:
-            s = SMBConnection(self.__targetDomain, self.__targetDomain)
+            s = SMBConnection(self.__targetDomain, self.__targetDomain, myName='localhost', timeout=10)
         try:
-            s.login('', '')
-        except Exception:
-            if s.getServerName() == '':
-                raise RuntimeError(f'Error while anonymously logging into {s.getRemoteHost()}')
-        else:
             try:
-                s.logoff()
+                s.login('', '')
             except Exception:
-                # We don't care about exceptions here as we already have the required
-                # information. This also works around the current SMB3 bug
+                if s.getServerName() == '':
+                    raise RuntimeError(f'Error while anonymously logging into {s.getRemoteHost()}')
+            else:
+                try:
+                    s.logoff()
+                except Exception:
+                    # We don't care about exceptions here as we already have the required
+                    # information. This also works around the current SMB3 bug
+                    pass
+            return "%s.%s" % (s.getServerName(), s.getServerDNSDomainName())
+        finally:
+            try:
+                s.close()
+            except Exception:
                 pass
-        return "%s.%s" % (s.getServerName(), s.getServerDNSDomainName())
 
     def getTGT(self, encType):
         if self.__doKerberos:

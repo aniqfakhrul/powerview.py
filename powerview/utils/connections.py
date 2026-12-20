@@ -38,6 +38,7 @@ from powerview.utils.certificate import (
 	key_to_pem,
 	cert_to_pem
 )
+import hashlib
 import random
 import ssl
 import threading
@@ -525,14 +526,21 @@ class ConnectionPool:
 class SMBConnectionEntry(ConnectionPoolEntry):
 	"""Represents a single SMB connection entry in the pool with metadata"""
 	
-	def __init__(self, connection, host, created_time=None):
+	def __init__(self, connection, host, created_time=None, auth_key=None):
 		super().__init__(connection, host, created_time)
-		self.host = host
+		self.host = host.lower()
+		self.auth_key = auth_key
 		self.last_check_time = time.time()
+		try:
+			connection._smb_lock = self._lock
+		except Exception:
+			pass
 	
-	def is_alive(self, force_check=False):
+	def is_alive(self, force_check=False, blocking=False):
 		"""Check if the underlying SMB connection is still alive"""
-		with self._lock:
+		if not self._lock.acquire(blocking=blocking):
+			return self.is_healthy
+		try:
 			if not self.is_healthy:
 				return False
 			current_time = time.time()
@@ -541,10 +549,12 @@ class SMBConnectionEntry(ConnectionPoolEntry):
 					self.connection._SMBConnection.echo()
 					self.last_check_time = current_time
 					return True
-				except Exception as e:
+				except Exception:
 					self.is_healthy = False
 					return False
 			return True
+		finally:
+			self._lock.release()
 	
 	def close(self):
 		"""Close the underlying SMB connection"""
@@ -558,73 +568,74 @@ class SMBConnectionEntry(ConnectionPoolEntry):
 
 class SMBConnectionPool(ConnectionPool):
 	"""
-	Specialized connection pool for managing SMB connections with:
-	- SMB-specific health checking via listShares()
-	- Enhanced keep-alive mechanism for SMB sessions
-	- Port fallback support (445 -> 139)
-	- Connection rotation for stealth operations
+	Specialized connection pool for managing SMB connections keyed by
+	(host, auth_key) with thread-safe keep-alive and eviction.
 	"""
 	
 	_pool_type = 'SMB'
 
-	def __init__(self, max_connections=20, cleanup_interval=400, keepalive_interval=300):
+	def __init__(self, max_connections=20, cleanup_interval=0, keepalive_interval=300):
 		super().__init__(max_connections, cleanup_interval, keepalive_interval)
-	
+
+	@staticmethod
+	def _normalize_key(host, auth_key=None):
+		if isinstance(host, tuple):
+			return (str(host[0]).lower(), host[1])
+		return (str(host).lower(), auth_key)
+
 	def _perform_keepalive(self):
 		"""Send keep-alive to all active SMB connections to maintain them"""
-		keepalive_hosts = []
-		dead_hosts = []
+		keepalive_entries = []
+		dead_entries = []
 		
 		with self._pool_lock:
-			for host, entry in list(self._pool.items()):
-				keepalive_hosts.append((host, entry))
+			for key, entry in list(self._pool.items()):
+				keepalive_entries.append((key, entry))
 		
-		for host, entry in keepalive_hosts:
+		for key, entry in keepalive_entries:
+			if not entry._lock.acquire(blocking=False):
+				continue
 			try:
-				if entry.is_alive(force_check=True):
+				if entry.is_alive(force_check=True, blocking=True):
 					entry.mark_used()
 				else:
-					dead_hosts.append((host, entry))
-					logging.debug(f"[SMBConnectionPool] {self._pool_type} SMB connection dead during keep-alive for host: {host}")
+					dead_entries.append((key, entry))
+					logging.debug(f"[SMBConnectionPool] {self._pool_type} SMB connection dead during keep-alive for host: {entry.host}")
 			except Exception as e:
-				dead_hosts.append((host, entry))
-				logging.debug(f"[SMBConnectionPool] {self._pool_type} SMB keep-alive error for host {host}: {str(e)}")
+				dead_entries.append((key, entry))
+				logging.debug(f"[SMBConnectionPool] {self._pool_type} SMB keep-alive error for host {entry.host}: {str(e)}")
+			finally:
+				entry._lock.release()
 		
-		for host, entry in dead_hosts:
-			self.remove_connection(host, expected=entry)
+		for key, entry in dead_entries:
+			self.remove_connection(key, expected=entry)
 	
-	def get_connection(self, host, connection_factory, show_exceptions=True):
+	def get_connection(self, host, connection_factory, show_exceptions=True, auth_key=None):
 		"""
-		Get an SMB connection for the specified host, creating one if necessary
-
-		Args:
-			host (str): Target host name or IP
-			connection_factory (callable): Function to create new SMB connections
-
-		Returns:
-			SMBConnection object for the host
-
-		Raises:
-			ConnectionError: If connection cannot be established or rate limited
+		Get an SMB connection for the specified host and credential key, creating one if necessary.
 		"""
-		host = host.lower()
+		pool_key = self._normalize_key(host, auth_key)
+		host_lower = pool_key[0]
 
-		if not self._can_attempt_connection(host):
-			raise ConnectionError(f"Too many recent failed SMB connection attempts to host {host}")
+		if not self._can_attempt_connection(pool_key):
+			error = ConnectionError(f"Too many recent failed SMB connection attempts to host {host_lower}")
+			if show_exceptions:
+				raise error
+			return None
 
 		# Check for existing live connection (lock held briefly, no I/O)
 		stale_entry = None
 		with self._pool_lock:
-			if host in self._pool:
-				entry = self._pool[host]
+			if pool_key in self._pool:
+				entry = self._pool[pool_key]
 				if entry.is_healthy:
 					entry.mark_used()
-					self._pool.move_to_end(host)
-					logging.debug(f"[SMBConnectionPool] {self._pool_type} reusing existing SMB connection for host: {host}")
+					self._pool.move_to_end(pool_key)
+					logging.debug(f"[SMBConnectionPool] {self._pool_type} reusing existing SMB connection for host: {host_lower}")
 					return entry.connection
 				else:
-					stale_entry = self._pool.pop(host)
-					logging.debug(f"[SMBConnectionPool] {self._pool_type} removed dead SMB connection for host: {host}")
+					stale_entry = self._pool.pop(pool_key)
+					logging.debug(f"[SMBConnectionPool] {self._pool_type} removed dead SMB connection for host: {host_lower}")
 		if stale_entry is not None:
 			stale_entry.close()
 
@@ -632,9 +643,9 @@ class SMBConnectionPool(ConnectionPool):
 		try:
 			new_connection = connection_factory()
 		except Exception as e:
-			self._record_connection_attempt(host, success=False)
+			self._record_connection_attempt(pool_key, success=False)
 			if show_exceptions:
-				logging.error(f"Failed to create SMB connection for host {host}: {str(e)}")
+				logging.error(f"Failed to create SMB connection for host {host_lower}: {str(e)}")
 				raise
 			return None
 
@@ -642,27 +653,27 @@ class SMBConnectionPool(ConnectionPool):
 		discarded = []
 		selected = new_connection
 		with self._pool_lock:
-			if host in self._pool:
-				existing = self._pool[host]
+			if pool_key in self._pool:
+				existing = self._pool[pool_key]
 				if existing.is_healthy:
 					existing.mark_used()
-					self._pool.move_to_end(host)
-					logging.debug(f"[SMBConnectionPool] {self._pool_type} discarding duplicate SMB connection for host: {host}")
+					self._pool.move_to_end(pool_key)
+					logging.debug(f"[SMBConnectionPool] {self._pool_type} discarding duplicate SMB connection for host: {host_lower}")
 					discarded.append(new_connection)
 					selected = existing.connection
 				else:
-					discarded.append(self._pool.pop(host))
+					discarded.append(self._pool.pop(pool_key))
 
 			if selected is new_connection:
 				if len(self._pool) >= self.max_connections:
-					oldest_host, oldest_entry = self._pool.popitem(last=False)
+					oldest_key, oldest_entry = self._pool.popitem(last=False)
 					discarded.append(oldest_entry)
-					logging.debug(f"[SMBConnectionPool] {self._pool_type} evicted oldest SMB connection for host: {oldest_host}")
+					logging.debug(f"[SMBConnectionPool] {self._pool_type} evicted oldest SMB connection for host: {oldest_entry.host}")
 
-				entry = SMBConnectionEntry(new_connection, host)
+				entry = SMBConnectionEntry(new_connection, host_lower, auth_key=pool_key[1])
 				entry.mark_used()
-				self._pool[host] = entry
-				logging.debug(f"[SMBConnectionPool] {self._pool_type} created new SMB connection for host: {host}")
+				self._pool[pool_key] = entry
+				logging.debug(f"[SMBConnectionPool] {self._pool_type} created new SMB connection for host: {host_lower}")
 
 		for item in discarded:
 			try:
@@ -672,21 +683,42 @@ class SMBConnectionPool(ConnectionPool):
 				pass
 
 		if selected is new_connection:
-			self._record_connection_attempt(host, success=True)
+			self._record_connection_attempt(pool_key, success=True)
 		return selected
 
-	def remove_connection(self, host, expected=None):
-		"""Remove an SMB connection from the pool with proper cleanup"""
-		host = host.lower()
+	def remove_connection(self, host, expected=None, auth_key=None):
+		"""Remove SMB connection(s) for a host (or exact (host, auth_key)) from the pool."""
+		removed = []
 		with self._pool_lock:
-			if expected is not None and self._pool.get(host) is not expected:
-				return
-			entry = self._pool.pop(host, None)
-		if entry:
+			if isinstance(host, tuple) or auth_key is not None:
+				pool_key = self._normalize_key(host, auth_key)
+				if expected is not None and self._pool.get(pool_key) is not expected:
+					return
+				entry = self._pool.pop(pool_key, None)
+				if entry is not None:
+					removed.append(entry)
+			else:
+				host_lower = str(host).lower()
+				for key in [k for k in list(self._pool.keys()) if (k[0] if isinstance(k, tuple) else k) == host_lower]:
+					if expected is not None and self._pool.get(key) is not expected:
+						continue
+					entry = self._pool.pop(key, None)
+					if entry is not None:
+						removed.append(entry)
+		for entry in removed:
 			entry.close()
-			logging.debug(f"[SMBConnectionPool] {self._pool_type} removed SMB connection for host: {host}")
-		else:
+			logging.debug(f"[SMBConnectionPool] {self._pool_type} removed SMB connection for host: {entry.host}")
+		if not removed:
 			logging.debug(f"[SMBConnectionPool] {self._pool_type} no SMB connection found for host: {host}")
+
+	def invalidate_connection(self, connection):
+		"""Evict a specific dead SMBConnection instance from the pool."""
+		removed = []
+		with self._pool_lock:
+			for key in [k for k, entry in list(self._pool.items()) if entry.connection is connection]:
+				removed.append(self._pool.pop(key))
+		for entry in removed:
+			entry.close()
 	
 	def get_pool_stats(self):
 		"""Get detailed statistics about the SMB connection pool"""
@@ -702,8 +734,16 @@ class SMBConnectionPool(ConnectionPool):
 				'hosts': {}
 			}
 
-		for host, entry in snapshot:
-			stats['hosts'][host] = {
+		host_counts = {}
+		for _, entry in snapshot:
+			host_counts[entry.host] = host_counts.get(entry.host, 0) + 1
+
+		for key, entry in snapshot:
+			label = entry.host
+			if host_counts.get(entry.host, 0) > 1 and isinstance(entry.auth_key, tuple) and len(entry.auth_key) >= 2:
+				cred_label = f"{entry.auth_key[0]}\\{entry.auth_key[1]}" if entry.auth_key[0] else entry.auth_key[1]
+				label = f"{entry.host} ({cred_label})"
+			stats['hosts'][label] = {
 				'last_used': entry.last_used,
 				'use_count': entry.use_count,
 				'age': time.time() - entry.created_time,
@@ -876,7 +916,7 @@ class CONNECTION:
 		# Child connections (cross-domain) don't need SMB pool maintenance threads
 		self._smb_pool = SMBConnectionPool(
 			max_connections=20,
-			cleanup_interval=0 if _is_child or getattr(args, 'query', None) else 400,
+			cleanup_interval=0 if _is_child or getattr(args, 'query', None) else getattr(args, 'pool_cleanup_interval', 0),
 			keepalive_interval=0 if _is_child or getattr(args, 'query', None) else getattr(args, 'keepalive_interval', 0)
 		)
 
@@ -2571,101 +2611,128 @@ class CONNECTION:
 		self._set_session_security_state(ldap_session, channel_binding="channel_binding" in security)
 		return ldap_server, ldap_session
 
+	def _resolve_smb_credentials(self, username=None, password=None, nthash=None, lmhash=None, aesKey=None, domain=None, useCache=True):
+		explicit_creds = any(v is not None for v in (username, password, nthash, lmhash, aesKey))
+		if explicit_creds:
+			eff_username = username or ''
+			eff_password = password or ''
+			eff_nthash = nthash or ''
+			eff_lmhash = lmhash or ''
+			eff_aesKey = aesKey or ''
+			eff_domain = domain if domain is not None else (self._bind_domain() or '')
+			use_kerberos = bool(eff_aesKey)
+			eff_use_cache = False
+		else:
+			eff_username = getattr(self, 'username', None) or ''
+			eff_password = getattr(self, 'password', None) or ''
+			eff_nthash = getattr(self, 'nthash', None) or ''
+			eff_lmhash = getattr(self, 'lmhash', None) or ''
+			eff_aesKey = getattr(self, 'auth_aes_key', None) or ''
+			eff_domain = domain if domain is not None else (self._bind_domain() or '')
+			if eff_aesKey:
+				use_kerberos = True
+				eff_use_cache = False
+			else:
+				use_kerberos = bool(getattr(self, 'use_kerberos', False))
+				eff_use_cache = useCache
+
+		secret_material = f"{eff_password}\x00{eff_lmhash}\x00{eff_nthash}\x00{eff_aesKey}".encode('utf-8', errors='surrogatepass')
+		cred_digest = hashlib.sha256(secret_material).hexdigest()[:16]
+		auth_key = (eff_domain.lower(), eff_username.lower(), use_kerberos, cred_digest)
+		return (
+			eff_username, eff_password, eff_nthash, eff_lmhash, eff_aesKey,
+			eff_domain, use_kerberos, eff_use_cache, explicit_creds, auth_key,
+		)
+
 	def init_smb_session(self, host, username=None, password=None, nthash=None, lmhash=None, aesKey=None, domain=None, timeout=10, useCache=True, force_new=False, show_exceptions=True):
 		"""
-		Initialize or retrieve an SMB session using the connection pool
-		
-		Args:
-			host: Target host name or IP
-			username: Username for authentication
-			password: Password for authentication
-			nthash: NT hash for authentication
-			lmhash: LM hash for authentication
-			aesKey: AES key for Kerberos authentication
-			domain: Domain for authentication
-			timeout: Connection timeout
-			useCache: Whether to use Kerberos cache
-			force_new: Force creation of new connection (removes existing)
-			
-		Returns:
-			SMBConnection object
-			
-		Raises:
-			ConnectionError: If connection cannot be established
+		Initialize or retrieve an SMB session using the connection pool keyed by (host, credentials).
 		"""
+		(
+			eff_username, eff_password, eff_nthash, eff_lmhash, eff_aesKey,
+			eff_domain, use_kerberos, eff_use_cache, explicit_creds, auth_key,
+		) = self._resolve_smb_credentials(username, password, nthash, lmhash, aesKey, domain, useCache)
+
 		if force_new:
-			self._smb_pool.remove_connection(host)
+			self._smb_pool.remove_connection(host, auth_key=auth_key)
 		
 		def smb_connection_factory():
-			return self._create_smb_connection(host, username, password, nthash, lmhash, aesKey, domain, timeout, useCache)
+			return self._create_smb_connection(
+				host,
+				username=eff_username,
+				password=eff_password,
+				nthash=eff_nthash,
+				lmhash=eff_lmhash,
+				aesKey=eff_aesKey,
+				domain=eff_domain,
+				timeout=timeout,
+				useCache=eff_use_cache,
+				_use_kerberos=use_kerberos,
+				_explicit_creds=explicit_creds,
+			)
 		
 		try:
-			return self._smb_pool.get_connection(host, smb_connection_factory, show_exceptions=show_exceptions)
+			return self._smb_pool.get_connection(host, smb_connection_factory, show_exceptions=show_exceptions, auth_key=auth_key)
 		except Exception as e:
 			if show_exceptions:
 				logging.error(f"Failed to get SMB connection for host {host}: {str(e)}")
 				raise
 
-	def _create_smb_connection(self, host, username=None, password=None, nthash=None, lmhash=None, aesKey=None, domain=None, timeout=10, useCache=True):
+	def _create_smb_connection(self, host, username=None, password=None, nthash=None, lmhash=None, aesKey=None, domain=None, timeout=10, useCache=True, _use_kerberos=None, _explicit_creds=None):
 		"""
-		Create a new SMB connection with enhanced error handling and port fallback
-		
-		Args:
-			host: Target host name or IP
-			username: Username for authentication
-			password: Password for authentication
-			nthash: NT hash for authentication
-			lmhash: LM hash for authentication
-			aesKey: AES key for Kerberos authentication
-			domain: Domain for authentication
-			timeout: Connection timeout
-			useCache: Whether to use Kerberos cache
-			
-		Returns:
-			SMBConnection object
-			
-		Raises:
-			ConnectionError: If connection cannot be established on any port
+		Create a new SMB connection with port 445 -> 139 fallback on connection refusal.
 		"""
-		username = username if username is not None else self.username
-		password = password if password is not None else self.password
-		nthash = nthash if nthash is not None else self.nthash
-		lmhash = lmhash if lmhash is not None else self.lmhash
-		aesKey = aesKey if aesKey is not None else self.auth_aes_key
-		domain = domain if domain is not None else self.domain
-		
-		if aesKey:
-			useKerberos = True
-			useCache = False
+		if _use_kerberos is None or _explicit_creds is None:
+			(
+				username, password, nthash, lmhash, aesKey,
+				domain, useKerberos, useCache, explicit_creds, _,
+			) = self._resolve_smb_credentials(username, password, nthash, lmhash, aesKey, domain, useCache)
 		else:
-			useKerberos = self.use_kerberos
+			useKerberos = _use_kerberos
+			explicit_creds = _explicit_creds
+
+		remote_host = host
+		if useKerberos and not is_ipaddress(host):
+			nameserver = getattr(self, 'nameserver', None)
+			use_system_ns = getattr(self, 'use_system_ns', False)
+			if nameserver or use_system_ns:
+				resolved = host2ip(host, nameserver=nameserver, dns_timeout=min(timeout, 3), use_system_ns=use_system_ns, no_prompt=True)
+				if resolved and is_ipaddress(resolved):
+					remote_host = resolved
 
 		ports = [445, 139]
 		
 		for port in ports:
 			conn = None
 			try:
-				logging.debug(f"[SMB] Attempting connection to {host}:{port}")
-				conn = SMBConnection(host, host, sess_port=port, timeout=timeout)
+				logging.debug(f"[SMB] Attempting connection to {host} ({remote_host}):{port}")
+				conn = SMBConnection(host, remote_host, myName='localhost', sess_port=port, timeout=timeout)
 
 				if useKerberos:
-					self._handle_kerberos_smb_auth(conn, host, username, password, domain, lmhash, nthash, aesKey, useCache)
+					self._handle_kerberos_smb_auth(
+						conn, host, username, password, domain, lmhash, nthash, aesKey, useCache,
+						explicit_creds=explicit_creds,
+					)
 				else:
 					conn.login(username, password, domain, lmhash, nthash)
 
 				logging.debug(f"[SMB] Successfully connected to {host}:{port}")
 				return conn
 
-			except OSError as e:
+			except ConnectionRefusedError as e:
 				if conn:
 					try: conn.close()
 					except Exception: pass
 				if port == 445 and 139 in ports:
-					logging.debug(f"[SMB] Port 445 failed for {host}, trying 139: {str(e)}")
+					logging.debug(f"[SMB] Port 445 refused for {host}, trying 139: {str(e)}")
 					continue
-				else:
-					logging.debug(f"[SMB] Connection failed to {host}:{port}: {str(e)}")
-					raise
+				raise
+			except OSError as e:
+				if conn:
+					try: conn.close()
+					except Exception: pass
+				logging.debug(f"[SMB] Connection failed to {host}:{port}: {str(e)}")
+				raise
 			except (SessionError, AssertionError) as e:
 				if conn:
 					try: conn.close()
@@ -2675,11 +2742,11 @@ class CONNECTION:
 		
 		raise ConnectionError(f"Failed to establish SMB connection to {host} on any port")
 
-	def _handle_kerberos_smb_auth(self, conn, host, username, password, domain, lmhash, nthash, aesKey, useCache):
+	def _handle_kerberos_smb_auth(self, conn, host, username, password, domain, lmhash, nthash, aesKey, useCache, explicit_creds=False):
 		"""
 		Handle Kerberos authentication for SMB connections
 		"""
-		smb_tgt = self.TGT
+		smb_tgt = None if explicit_creds else getattr(self, 'TGT', None)
 		smb_tgs = None
 
 		if smb_tgt:
@@ -2701,15 +2768,16 @@ class CONNECTION:
 
 				logging.debug(f'Using Kerberos Cache: {os.getenv("KRB5CCNAME")}')
 				target_name = conn.getRemoteName() or host
-				principal = f'cifs/{target_name.upper()}@{domain.upper()}'
+				principal = f'cifs/{target_name.lower()}@{domain.upper()}'
 
-				creds = ccache.getCredential(principal)
+				creds = ccache.getCredential(principal, anySPN=True)
 				if creds is None:
 					principal = f'krbtgt/{domain.upper()}@{domain.upper()}'
-					creds = ccache.getCredential(principal)
+					creds = ccache.getCredential(principal, anySPN=False)
 					if creds is not None:
 						smb_tgt = creds.toTGT()
-						self.TGT = smb_tgt
+						if not explicit_creds:
+							self.TGT = smb_tgt
 						logging.debug('Using TGT from cache')
 					else:
 						logging.debug('No valid credentials found in cache')
@@ -2724,7 +2792,8 @@ class CONNECTION:
 					username = ccache.principal.components[0]['data'].decode('utf-8')
 					logging.debug(f'Username retrieved from CCache: {username}')
 
-		conn.kerberosLogin(username, password, domain, lmhash, nthash, aesKey, self.dc_ip, smb_tgt, smb_tgs)
+		kdc_host = getattr(self, 'kdcHost', None) or getattr(self, 'dc_ip', None)
+		conn.kerberosLogin(username, password, domain, lmhash, nthash, aesKey, kdc_host, smb_tgt, smb_tgs)
 
 	@staticmethod
 	def get_dynamic_endpoint(interface, target, port=135, timeout=10):

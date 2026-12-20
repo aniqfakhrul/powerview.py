@@ -588,16 +588,20 @@ class EventLogQuery:
                 pass
             return []
 
-        # Download via SMB
+        # Download via SMB (reuses pooled session, supporting Kerberos/AES/hashes/timeouts)
         local_file = None
         events = []
         try:
-            from impacket.smbconnection import SMBConnection
-            smb = SMBConnection(host, host)
-            if lmhash or nthash:
-                smb.login(username or '', password or '', domain or '', lmhash or '', nthash or '')
-            else:
-                smb.login(username or '', password or '', domain or '')
+            smb = self.conn.init_smb_session(
+                host,
+                username=username,
+                password=password,
+                domain=domain,
+                lmhash=lmhash,
+                nthash=nthash,
+            )
+            if not smb:
+                raise ConnectionError(f"Failed to establish SMB session to {host}")
 
             local_file = tempfile.NamedTemporaryFile(suffix='.evtx', delete=False)
             smb.getFile('C$', smb_path, local_file.write)
@@ -619,8 +623,6 @@ class EventLogQuery:
                 logging.debug(f"[Get-EventLog] Cleaned up {remote_path} on target")
             except Exception as e:
                 logging.warning(f"[Get-EventLog] Failed to clean up remote file: {e}")
-
-            smb.logoff()
         except Exception as e:
             logging.error(f"[Get-EventLog] SMB download/parse failed: {e}")
         finally:
