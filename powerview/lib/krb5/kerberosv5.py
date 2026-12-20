@@ -288,8 +288,8 @@ def getKerberosTGT(clientName, password, domain, lmhash, nthash, aesKey='', kdcH
         reqBody = seq_set(asReq, 'req-body')
 
         opts = list()
-        #opts.append( constants.KDCOptions.forwardable.value )
-        #opts.append( constants.KDCOptions.renewable.value )
+        opts.append( constants.KDCOptions.forwardable.value )
+        opts.append( constants.KDCOptions.renewable.value )
         opts.append( constants.KDCOptions.proxiable.value )
         reqBody['kdc-options'] = constants.encodeFlags(opts)
 
@@ -348,7 +348,7 @@ def getKerberosTGT(clientName, password, domain, lmhash, nthash, aesKey='', kdcH
 
     return tgt, cipher, key, sessionKey
 
-def getKerberosTGS(serverName, domain, kdcHost, tgt, cipher, sessionKey, options, encType):
+def getKerberosTGS(serverName, domain, kdcHost, tgt, cipher, sessionKey, options=None, encType=None):
 
     # Decode the TGT
     try:
@@ -407,12 +407,11 @@ def getKerberosTGS(serverName, domain, kdcHost, tgt, cipher, sessionKey, options
 
     reqBody = seq_set(tgsReq, 'req-body')
 
-    opts = options
-    #opts.append( constants.KDCOptions.forwardable.value )
-    #opts.append( constants.KDCOptions.renewable.value )
-    #opts.append( constants.KDCOptions.canonicalize.value )
-    #opts.append( constants.KDCOptions.renewable_ok.value )
-    #opts.append( constants.KDCOptions.canonicalize.value )
+    opts = list(options) if options is not None else [
+        constants.KDCOptions.forwardable.value,
+        constants.KDCOptions.renewable.value,
+        constants.KDCOptions.canonicalize.value,
+    ]
 
     reqBody['kdc-options'] = constants.encodeFlags(opts)
     seq_set(reqBody, 'sname', serverName.components_to_asn1)
@@ -464,8 +463,9 @@ def getKerberosTGS(serverName, domain, kdcHost, tgt, cipher, sessionKey, options
         return r, cipher, sessionKey, newSessionKey
     else:
         # Let's extract the Ticket, change the domain and keep asking
-        domain = spn.components[1]
-        return getKerberosTGS(serverName, domain, kdcHost, r, cipher, newSessionKey, options=options, encType=encType)
+        next_domain = spn.components[1]
+        next_kdc = kdcHost if next_domain.upper() == domain.upper() else None
+        return getKerberosTGS(serverName, next_domain, next_kdc, r, cipher, newSessionKey, options=options, encType=encType)
 
 ################################################################################
 # DCE RPC Helpers

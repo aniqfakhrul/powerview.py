@@ -205,6 +205,37 @@ class LdapsTlsTests(unittest.TestCase):
         self.assertEqual(first.version, ssl.PROTOCOL_TLS_CLIENT)
         self.assertEqual(retry.version, ssl.PROTOCOL_TLSv1)
 
+    def test_explicit_ldaps_refuses_plaintext_downgrade(self):
+        conn = self.make_session_conn()
+        conn._explicit_tls_proto = True
+        failure = ldap3.core.exceptions.LDAPSocketOpenError('handshake failed')
+        conn.init_ldap_connection = MagicMock(side_effect=[failure, failure])
+        with self.assertRaisesRegex(ConnectionSetupError, 'refusing plaintext downgrade'):
+            conn.init_ldap_session()
+        self.assertTrue(conn.use_ldaps)
+        self.assertFalse(conn.use_ldap)
+        self.assertEqual(conn.init_ldap_connection.call_count, 2)
+
+    def test_tcp_timeout_skips_legacy_tls_retry(self):
+        conn = self.make_session_conn()
+        conn._explicit_tls_proto = True
+        conn.init_ldap_connection = MagicMock(side_effect=ldap3.core.exceptions.LDAPSocketOpenError('timed out'))
+        with self.assertRaises(ConnectionSetupError):
+            conn.init_ldap_session()
+        self.assertEqual(conn.init_ldap_connection.call_count, 1)
+
+    def test_schannel_over_ldaps_binds_and_honors_user_dn(self):
+        conn = make_conn(use_ssl=True, ldap_user_dn='CN=alice,DC=example,DC=test')
+        tls = MagicMock()
+        server = MagicMock(ssl=True)
+        session = MagicMock(result={'result': 0}, bound=True, closed=False)
+        with patch.object(ldap3, 'Server', return_value=server), \
+                patch.object(conn, '_new_ldap3_connection', return_value=session) as factory:
+            conn.init_ldap_schannel_connection('dc.example.test', tls)
+        kwargs = factory.call_args.kwargs
+        self.assertEqual(kwargs['auto_bind'], ldap3.AUTO_BIND_NO_TLS)
+        self.assertEqual(kwargs['sasl_credentials'], 'dn:CN=alice,DC=example,DC=test')
+
     def test_falls_back_to_plain_ldap_when_both_tls_attempts_fail(self):
         conn = self.make_session_conn()
         failure = ldap3.core.exceptions.LDAPSocketOpenError('handshake failed')
@@ -498,6 +529,20 @@ class SpnegoNtlmSealTests(unittest.TestCase):
         for seq, message in enumerate((b'first response', b'second response')):
             self.assertEqual(client.unseal(self.server_seal(key, message, seq, server)), message)
 
+    def test_replayed_or_out_of_order_sequence_is_rejected(self):
+        from impacket import ntlm
+        from Cryptodome.Cipher import ARC4
+        from powerview.utils.connections import SpnegoNtlmSeal
+        key = b'K' * 16
+        client = SpnegoNtlmSeal(self.FLAGS, key)
+        server = ARC4.new(ntlm.SEALKEY(self.FLAGS, key, 'Server')).encrypt
+        first = self.server_seal(key, b'first', 0, server)
+        self.assertEqual(client.unseal(first), b'first')
+        with self.assertRaises(ldap3.core.exceptions.LDAPSignatureVerificationFailedError):
+            client.unseal(first)
+        with self.assertRaises(ldap3.core.exceptions.LDAPSignatureVerificationFailedError):
+            client.unseal(b'short')
+
     def test_tampered_message_is_rejected(self):
         from impacket import ntlm
         from Cryptodome.Cipher import ARC4
@@ -575,6 +620,8 @@ class ReconnectTests(unittest.TestCase):
         self.assertEqual({call.args[0] for call in cache.getCredential.call_args_list}, {
             'krbtgt/CHILD.EXAMPLE.TEST@CHILD.EXAMPLE.TEST', 'ldap/dc.example.test@EXAMPLE.TEST',
         })
+        krbtgt_calls = [c for c in cache.getCredential.call_args_list if c.args[0].startswith('krbtgt/')]
+        self.assertTrue(krbtgt_calls and all(c.kwargs.get('anySPN') is False for c in krbtgt_calls))
 
     def test_kerberos_netbios_domain_binds_as_the_realm_the_kdc_issued(self):
         from impacket.krb5.asn1 import AS_REP, seq_set
@@ -598,8 +645,8 @@ class ReconnectTests(unittest.TestCase):
         server.info.other = {'defaultNamingContext': ['DC=example,DC=test']}
         with (
             patch.dict('os.environ', clear=False) as env,
-            patch('impacket.krb5.kerberosv5.getKerberosTGT', return_value=(encoder.encode(rep), None, None, None)),
-            patch('impacket.krb5.kerberosv5.getKerberosTGS', return_value=(b'tgs', None, None, None)) as tgs,
+            patch('powerview.lib.krb5.kerberosv5.getKerberosTGT', return_value=(encoder.encode(rep), None, None, None)),
+            patch('powerview.lib.krb5.kerberosv5.getKerberosTGS', return_value=(b'tgs', None, None, None)) as tgs,
             patch('impacket.krb5.ccache.CCache') as ccache_cls,
             patch('tempfile.NamedTemporaryFile'),
             patch.object(ldap3, 'Server', return_value=server),

@@ -15,6 +15,7 @@ from ldap3.core.exceptions import LDAPSignatureVerificationFailedError
 from powerview.lib.krb5.gss import accept_ap_rep
 
 from .encoder.records.utils import Net7BitInteger
+from .error import ADWSError
 from .transport import receive_exactly
 
 
@@ -136,6 +137,7 @@ class NNS:
 		self._session_key: bytes = b""
 		self._flags: int = -1
 		self._sequence: int = 0
+		self._server_sequence: int = 0
 
 		# Kerberos-specific
 		self._aesKey = aesKey
@@ -224,14 +226,22 @@ class NNS:
 
 		# NTLM: payload is [16-byte signature][ciphertext]
 		signature = payload[0:16]
+		expected_seq = getattr(self, '_server_sequence', 0)
+		received_seq = struct.unpack('<I', signature[12:16])[0]
+		if received_seq != expected_seq:
+			raise LDAPSignatureVerificationFailedError(
+				f'ADWS NTLM out-of-sequence message (expected {expected_seq}, got {received_seq})'
+			)
 		cipherText = payload[16:]
 		clearText = self._server_sealing_handle(cipherText)
+		signed_seq = expected_seq if expected_seq < 0x80000000 else expected_seq - 0x100000000
 		expected = impacket.ntlm.MAC(
 			self._flags, self._server_sealing_handle, self._server_signing_key,
-			struct.unpack('<i', signature[12:16])[0], clearText,
+			signed_seq, clearText,
 		).getData()
 		if not compare_digest(expected, signature):
 			raise LDAPSignatureVerificationFailedError('ADWS NTLM signature verification failed')
+		self._server_sequence = (expected_seq + 1) & 0xFFFFFFFF
 		return clearText
 
 	def sendall(self, data: bytes):
@@ -322,7 +332,7 @@ class NNS:
 		# Step 3: Receive server response (DONE with AP-REP payload)
 		server_resp = self._recv_handshake()
 		if server_resp["message_id"] == MessageID.ERROR:
-			raise SystemExit("[-] Kerberos Auth Failed: server rejected token")
+			raise ADWSError("Kerberos Auth Failed: server rejected token")
 
 		# Step 4: Build the message protection context from the AP-REP
 		negTokenResp = impacket.spnego.SPNEGO_NegTokenResp(server_resp["payload"])
@@ -332,7 +342,7 @@ class NNS:
 		if server_resp["message_id"] == MessageID.IN_PROGRESS:
 			server_done = self._recv_handshake()
 			if server_done["message_id"] == MessageID.ERROR:
-				raise SystemExit("[-] Kerberos Auth Failed: server rejected auth")
+				raise ADWSError("Kerberos Auth Failed: server rejected auth")
 
 		self._krb_ctx = krb_ctx
 		self._auth_type = 'kerberos'
@@ -419,6 +429,7 @@ class NNS:
 		# set up info for crypto
 		self._flags = NTLMSSP_chall_resp["flags"]
 		self._sequence = 0
+		self._server_sequence = 0
 		self._auth_type = 'ntlm'
 
 		if self._flags & impacket.ntlm.NTLMSSP_NEGOTIATE_EXTENDED_SESSIONSECURITY:
@@ -443,14 +454,13 @@ class NNS:
 
 		else:
 			logging.debug("We are doing basic ntlm auth")
-			# same key for both ways
+			# same key for both ways, but independent RC4 stream states
 			self._client_signing_key = self._session_key
 			self._server_signing_key = self._session_key
 			self._client_sealing_key = self._session_key
 			self._server_sealing_key = self._session_key
-			cipher = ARC4.new(self._client_sealing_key)
-			self._client_sealing_handle = cipher.encrypt
-			self._server_sealing_handle = cipher.encrypt
+			self._client_sealing_handle = ARC4.new(self._client_sealing_key).encrypt
+			self._server_sealing_handle = ARC4.new(self._server_sealing_key).encrypt
 
 		# Fit the challenge response into the ResponseToken of our NegTokenTarg
 		c_NegTokenTarg = impacket.spnego.SPNEGO_NegTokenResp()
@@ -473,7 +483,6 @@ class NNS:
 
 		# check for errors
 		if NNS_msg_done["message_id"] == 0x15:
-			err_type, err_msg = ERROR_MESSAGES[
-				int.from_bytes(NNS_msg_done["payload"], "big")
-			]
-			raise SystemExit(f"[-] NTLM Auth Failed with error {err_type} {err_msg}")
+			err_code = int.from_bytes(NNS_msg_done["payload"], "big")
+			err_type, err_msg = ERROR_MESSAGES.get(err_code, (hex(err_code), "Unknown NTLM error"))
+			raise ADWSError(f"NTLM Auth Failed with error {err_type} {err_msg}")

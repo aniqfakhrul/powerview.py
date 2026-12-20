@@ -43,6 +43,7 @@ import ssl
 import threading
 from collections import OrderedDict
 from datetime import datetime, timezone
+from hmac import compare_digest
 import time
 import ldap3
 import logging
@@ -52,6 +53,7 @@ from binascii import unhexlify
 import tempfile
 import os
 import socket
+from impacket import ntlm as _impacket_ntlm
 
 from ldap3.operation import bind
 from ldap3.core.results import RESULT_SUCCESS, RESULT_STRONGER_AUTH_REQUIRED
@@ -105,28 +107,48 @@ LDAP_SASL_BUFFER_SIZE = 0x400000
 
 class SpnegoNtlmSeal:
 	def __init__(self, flags, session_key):
-		from impacket import ntlm
 		from Cryptodome.Cipher import ARC4
 		self._flags = flags
-		self._client_signing_key = ntlm.SIGNKEY(flags, session_key)
-		self._server_signing_key = ntlm.SIGNKEY(flags, session_key, 'Server')
-		self._client_handle = ARC4.new(ntlm.SEALKEY(flags, session_key)).encrypt
-		self._server_handle = ARC4.new(ntlm.SEALKEY(flags, session_key, 'Server')).encrypt
+		self._client_signing_key = _impacket_ntlm.SIGNKEY(flags, session_key)
+		self._server_signing_key = _impacket_ntlm.SIGNKEY(flags, session_key, 'Server')
+		self._client_handle = ARC4.new(_impacket_ntlm.SEALKEY(flags, session_key)).encrypt
+		self._server_handle = ARC4.new(_impacket_ntlm.SEALKEY(flags, session_key, 'Server')).encrypt
 		self._sequence = 0
+		self._server_sequence = 0
+
+	@staticmethod
+	def _signed_seq(seq):
+		return seq if seq < 0x80000000 else seq - 0x100000000
 
 	def seal(self, message):
-		from impacket import ntlm
-		sealed, signature = ntlm.SEAL(self._flags, self._client_signing_key, None, message, message, self._sequence, self._client_handle)
-		self._sequence += 1
+		sealed, signature = _impacket_ntlm.SEAL(
+			self._flags, self._client_signing_key, None, message, message,
+			self._signed_seq(self._sequence), self._client_handle
+		)
+		self._sequence = (self._sequence + 1) & 0xFFFFFFFF
 		return signature.getData() + sealed
 
 	def unseal(self, message):
-		from impacket import ntlm
+		if len(message) < 16:
+			raise ldap3.core.exceptions.LDAPSignatureVerificationFailedError(
+				f"Truncated sealed LDAP message ({len(message)} bytes)"
+			)
 		signature = message[:16]
+		received_seq = unpack('<I', signature[12:16])[0]
+		if received_seq != self._server_sequence:
+			raise ldap3.core.exceptions.LDAPSignatureVerificationFailedError(
+				f"Out-of-sequence sealed LDAP message (expected {self._server_sequence}, got {received_seq})"
+			)
 		plain = self._server_handle(message[16:])
-		expected = ntlm.MAC(self._flags, self._server_handle, self._server_signing_key, unpack('<i', signature[12:16])[0], plain).getData()
-		if expected != signature:
-			raise ldap3.core.exceptions.LDAPSignatureVerificationFailedError(f"Signature verification failed for a sealed LDAP message (expected {expected.hex()}, got {signature.hex()})")
+		expected = _impacket_ntlm.MAC(
+			self._flags, self._server_handle, self._server_signing_key,
+			self._signed_seq(self._server_sequence), plain
+		).getData()
+		if not compare_digest(expected, signature):
+			raise ldap3.core.exceptions.LDAPSignatureVerificationFailedError(
+				f"Signature verification failed for a sealed LDAP message (expected {expected.hex()}, got {signature.hex()})"
+			)
+		self._server_sequence = (self._server_sequence + 1) & 0xFFFFFFFF
 		return plain
 
 class ConnectionPoolEntry:
@@ -843,7 +865,7 @@ class CONNECTION:
 			return "LDAP channel binding is enforced but the installed ldap3 does not support channel binding"
 		return "LDAP channel binding is enforced and the server rejected the channel binding token"
 
-	def __init__(self, args, _is_child=False):
+	def __init__(self, args, _is_child=False, _pfx_creds=None):
 		session_lock(self)
 		self.args = args
 		self._connection_pool = ConnectionPool(
@@ -891,9 +913,11 @@ class CONNECTION:
 
 		self.pfx = args.pfx
 		self.pfx_pass = None
-		self.do_certificate = True if self.pfx is not None else False
+		self.do_certificate = True if (self.pfx is not None or _pfx_creds is not None) else False
 
-		if self.pfx:
+		if _pfx_creds is not None:
+			self.key, self.cert = _pfx_creds
+		elif self.pfx:
 			try:
 				with open(self.pfx, "rb") as f:
 					pfx = f.read()
@@ -909,10 +933,17 @@ class CONNECTION:
 					logging.warning("Certificate requires password. Supply password")
 					from getpass import getpass
 					self.pfx_pass = getpass("Password:").encode()
-					self.key, self.cert = load_pfx(pfx, self.pfx_pass)
+					try:
+						self.key, self.cert = load_pfx(pfx, self.pfx_pass)
+					except Exception as pass_err:
+						logging.error(f"Failed to load certificate: {str(pass_err)}")
+						raise ConnectionSetupError(f"Failed to load certificate: {str(pass_err)}") from pass_err
+				else:
+					logging.error(f"Failed to load certificate: {str(e)}")
+					raise ConnectionSetupError(f"Failed to load certificate: {str(e)}") from e
 			except Exception as e:
 				logging.error(f"Unknown error: {str(e)}")
-				raise ConnectionSetupError(f"Failed to load certificate: {str(e)}")
+				raise ConnectionSetupError(f"Failed to load certificate: {str(e)}") from e
 		
 		# auth method
 		self.auth_method = ldap3.NTLM
@@ -932,18 +963,16 @@ class CONNECTION:
 				logging.error(f"Couldn't resolve {args.ldap_address}")
 				raise ConnectionSetupError(f"Couldn't resolve {args.ldap_address}")
 			self.ldap_address = _ldap_address
-			args.ldap_address = _ldap_address
 		else:
 			self.ldap_address = args.ldap_address
 
-		if args.dc_ip:
-			self.dc_ip = args.dc_ip
-		else:
-			self.dc_ip = self.ldap_address
-			args.dc_ip = self.dc_ip
-	   
+		self.dc_ip = args.dc_ip if args.dc_ip else self.ldap_address
 		self.kdcHost = self.dc_ip
 		self.targetDomain = None
+
+		# Record whether the caller explicitly requested a TLS-only LDAP protocol
+		# before defaulting unset protocol flags to LDAPS.
+		self._explicit_tls_proto = bool(self.use_ldaps or self.use_gc_ldaps)
 
 		# if no protocol is specified, use ldaps
 		if not self.use_ldap and not self.use_ldaps and not self.use_gc and not self.use_gc_ldaps and not self.use_adws:
@@ -1019,7 +1048,8 @@ class CONNECTION:
 				logging.debug("Primary domain connection is dead, creating new one")
 		
 		def connection_factory():
-			new_conn = CONNECTION(self.args, _is_child=True)
+			pfx_creds = (self.key, self.cert) if getattr(self, 'do_certificate', False) and hasattr(self, 'key') and hasattr(self, 'cert') else None
+			new_conn = CONNECTION(self.args, _is_child=True, _pfx_creds=pfx_creds)
 			try:
 				new_conn.auth_domain = self._bind_domain()
 				new_conn.username = self.username
@@ -1032,12 +1062,17 @@ class CONNECTION:
 				new_conn.TGS = None
 				new_conn.use_kerberos = self.use_kerberos
 				new_conn.use_simple_auth = self.use_simple_auth
+				new_conn.do_certificate = getattr(self, 'do_certificate', False)
 				new_conn.auth_method = self.auth_method
 				new_conn.use_ldap = self.use_ldap
 				new_conn.use_ldaps = self.use_ldaps
 				new_conn.use_gc = self.use_gc
 				new_conn.use_gc_ldaps = self.use_gc_ldaps
 				new_conn.use_adws = self.use_adws
+				new_conn._explicit_tls_proto = getattr(self, '_explicit_tls_proto', False)
+				new_conn.sign_and_seal = getattr(self, 'sign_and_seal', True)
+				new_conn.channel_binding = getattr(self, 'channel_binding', True)
+				new_conn.port = getattr(self, 'port', None)
 				new_conn.obfuscation = self.obfuscation
 
 				updated_addr = new_conn.update_temp_ldap_address(domain)
@@ -1080,24 +1115,61 @@ class CONNECTION:
 			logging.warning(f"Failed to get connection for domain {domain}: {str(e)}")
 			raise
 
-	def get_alt_server_info(self, read_server_info=False):
-		_server = ldap3.Server(self.args.ldap_address, get_info=ldap3.ALL, connect_timeout=getattr(self.args, "ldap_timeout", 30))
-		_connection = self._new_ldap3_connection(_server, receive_timeout=getattr(self.args, "ldap_timeout", 30))
-		try:
-			_connection.open(read_server_info=read_server_info)
-			_connection.search(search_base='',
-										search_filter='(objectClass=*)',
-										search_scope=ldap3.BASE,
-										attributes=['dnsHostName','defaultNamingContext', 'namingContexts', 'supportedCapabilities'],
-										dereference_aliases=ldap3.DEREF_NEVER)
-			if not _connection.response:
-				return {}
-			return _connection.response[0].get('attributes', {})
-		finally:
+	def get_alt_server_info(self, address=None, read_server_info=False):
+		host = address or getattr(self, 'ldap_address', None) or self.args.ldap_address
+		timeout = getattr(self.args, "ldap_timeout", 30)
+		get_info = ldap3.ALL if read_server_info else ldap3.NONE
+		candidates = [(False, 389, None), (True, 636, self._ldaps_tls())]
+		if getattr(self, 'use_ldaps', False) or getattr(self, 'use_gc_ldaps', False):
+			candidates.reverse()
+		last_error = None
+		for use_ssl, default_port, tls in candidates:
+			port = self.port if (getattr(self, 'port', None) and ((use_ssl and (self.use_ldaps or self.use_gc_ldaps)) or (not use_ssl and (self.use_ldap or self.use_gc)))) else default_port
+			_server = ldap3.Server(host, port=port, use_ssl=use_ssl, tls=tls, get_info=get_info, connect_timeout=timeout)
+			_connection = self._new_ldap3_connection(_server, receive_timeout=timeout)
 			try:
-				_connection.unbind()
-			except Exception:
-				pass
+				_connection.open(read_server_info=read_server_info)
+				_connection.search(
+					search_base='',
+					search_filter='(objectClass=*)',
+					search_scope=ldap3.BASE,
+					attributes=['dnsHostName', 'defaultNamingContext', 'namingContexts', 'supportedCapabilities'],
+					dereference_aliases=ldap3.DEREF_NEVER
+				)
+				if not _connection.response:
+					return {}
+				return _connection.response[0].get('attributes', {})
+			except Exception as exc:
+				last_error = exc
+			finally:
+				try:
+					_connection.unbind()
+				except Exception:
+					pass
+		if last_error is not None:
+			raise last_error
+		return {}
+
+	@staticmethod
+	def _server_domain_from_info(server):
+		try:
+			other = getattr(getattr(server, 'info', None), 'other', None)
+			contexts = other.get("defaultNamingContext") if isinstance(other, dict) else None
+			if isinstance(contexts, list) and contexts:
+				return dn2domain(contexts[0])
+			if isinstance(contexts, str) and contexts:
+				return dn2domain(contexts)
+		except Exception:
+			pass
+		return None
+
+	@staticmethod
+	def _is_tcp_connect_failure(error):
+		cause = getattr(error, '__cause__', None) or getattr(error, '__context__', None)
+		if isinstance(error, (ConnectionRefusedError, TimeoutError, socket.timeout)) or isinstance(cause, (ConnectionRefusedError, TimeoutError, socket.timeout)):
+			return True
+		text = str(error).lower()
+		return any(marker in text for marker in ('connection refused', 'timed out', 'no route to host', 'network is unreachable'))
 
 	def get_pool_stats(self):
 		stats = {
@@ -1432,9 +1504,19 @@ class CONNECTION:
 					ldap3.core.exceptions.LDAPSocketReceiveError,
 					ldap3.core.exceptions.LDAPBindError) as e:
 				logging.error(f"Reconnection error: {str(e)}")
+				if getattr(self, 'use_kerberos', False):
+					self.TGS = None
+					err_upper = str(e).upper()
+					if ('EXPIRED' in err_upper or 'TKT_EXPIRED' in err_upper) and (self.password or self.nthash or self.auth_aes_key):
+						self.TGT = None
 				retry_count += 1
 			except Exception as e:
 				logging.error(f"Unexpected error during reconnection: {str(e)}")
+				if getattr(self, 'use_kerberos', False):
+					self.TGS = None
+					err_upper = str(e).upper()
+					if ('EXPIRED' in err_upper or 'TKT_EXPIRED' in err_upper) and (self.password or self.nthash or self.auth_aes_key):
+						self.TGT = None
 				retry_count += 1
 
 		if not success:
@@ -1500,7 +1582,7 @@ class CONNECTION:
 			raise ConnectionSetupError('SIMPLE authentication is not supported over ADWS. Use LDAP/LDAPS or NTLM/Kerberos')
 		if _retry_depth > 3:
 			raise ConnectionSetupError("Maximum LDAP session retry depth exceeded")
-		if self.targetDomain and self.targetDomain != self.domain and self.kdcHost:
+		if self.targetDomain and self.targetDomain.casefold() != (self.domain or '').casefold() and self.kdcHost:
 			self.kdcHost = None
 
 		if use_ldap:
@@ -1511,19 +1593,19 @@ class CONNECTION:
 		if self.use_kerberos:
 			try:
 				if ldap_address and is_ipaddress(ldap_address):
-					dns_hosts = self.get_alt_server_info().get("dnsHostName")
+					dns_hosts = self.get_alt_server_info(address=ldap_address).get("dnsHostName")
 					target = dns_hosts[0] if dns_hosts else None
 					if not target:
 						target = get_machine_name(ldap_address)
 					self.kdcHost = self.kdcHost or target
 				elif self.ldap_address is not None and is_ipaddress(self.ldap_address):
-					dns_hosts = self.get_alt_server_info().get("dnsHostName")
+					dns_hosts = self.get_alt_server_info(address=self.ldap_address).get("dnsHostName")
 					target = dns_hosts[0] if dns_hosts else None
 					if not target:
 						target = get_machine_name(self.ldap_address)
 					self.kdcHost = self.kdcHost or target
 				else:
-					target = self.ldap_address
+					target = ldap_address or self.ldap_address
 				if not self.domain and target is not None and is_valid_fqdn(target):
 					self.domain = ".".join(target.split(".")[1:]) if "." in target else target
 				# Fill in missing parts of the client identity from the ccache.
@@ -1539,13 +1621,12 @@ class CONNECTION:
 					except Exception:
 						pass
 			except Exception as e:
-				if self.args.stack_trace:
-					raise e
-				logging.debug("Performing reverse DNS lookup")
-				target = ip2host(self.ldap_address, nameserver=self.nameserver, timeout=5)
+				logging.debug(f"Hostname lookup via LDAP/SMB failed ({e}); performing reverse DNS lookup")
+				lookup_ip = ldap_address if (ldap_address and is_ipaddress(ldap_address)) else self.ldap_address
+				target = ip2host(lookup_ip, nameserver=self.nameserver, timeout=5)
 				if not target:
 					logging.warning(f"Failed to get computer hostname. The domain probably does not support NTLM authentication. Skipping...")
-					target = self.ldap_address
+					target = lookup_ip
 
 			if not is_valid_fqdn(target):
 				logging.error("Kerberos authentication requires FQDN instead of IP")
@@ -1599,9 +1680,19 @@ class CONNECTION:
 					ciphers="ALL:@SECLEVEL=0",
 					ssl_options=[ssl.OP_ALL],
 				)
-			self.ldap_server, self.ldap_session = self.init_ldap_schannel_connection(target, tls)
+			try:
+				self.ldap_server, self.ldap_session = self.init_ldap_schannel_connection(target, tls)
+			finally:
+				for path in list(self._temp_cert_files):
+					try:
+						os.unlink(path)
+					except OSError:
+						pass
+				self._temp_cert_files = []
 			self.username = self._extract_username_from_whoami()
-			self.domain = dn2domain(self.ldap_server.info.other["defaultNamingContext"][0])
+			server_domain = self._server_domain_from_info(self.ldap_server)
+			if server_domain:
+				self.domain = server_domain
 			return self.ldap_server, self.ldap_session
 
 		_anonymous = False
@@ -1634,7 +1725,9 @@ class CONNECTION:
 				# setting back to default
 				self.relay = False
 				self.username = self._extract_username_from_whoami()
-				self.domain = dn2domain(self.ldap_server.info.other["defaultNamingContext"][0])
+				server_domain = self._server_domain_from_info(self.ldap_server)
+				if server_domain:
+					self.domain = server_domain
 				return self.ldap_server, self.ldap_session
 			else:
 				logging.debug("No credentials supplied. Using ANONYMOUS access")
@@ -1655,47 +1748,63 @@ class CONNECTION:
 			try:
 				self.ldap_server, self.ldap_session = _bind(self._ldaps_tls())
 				self.username = self._extract_username_from_whoami()
-				self.domain = dn2domain(self.ldap_server.info.other["defaultNamingContext"][0])
-				return self.ldap_server, self.ldap_session
-			except (ldap3.core.exceptions.LDAPSocketOpenError, ConnectionResetError):
-				try:
-					logging.debug('TLS handshake failed, retrying with legacy TLS 1.0')
-					self.ldap_server, self.ldap_session = _bind(self._ldaps_tls(legacy=True))
-					self.username = self._extract_username_from_whoami()
-					self.domain = dn2domain(self.ldap_server.info.other["defaultNamingContext"][0])
-					return self.ldap_server, self.ldap_session
-				except ConnectionSetupError:
-					raise
-				except Exception:
-					if self.use_ldaps:
-						logging.debug('Error bind to LDAPS, trying LDAP')
-						self.set_proto("ldap")
-					elif self.use_gc_ldaps:
-						logging.debug('Error bind to GC ssl, trying GC')
-						self.set_proto("gc")
-					return self.init_ldap_session(_retry_depth=_retry_depth + 1)
-		elif self.use_adws:
-			self.ldap_server, self.ldap_session = self.init_adws_session()
-			self._set_session_security_state()
-			# Extract domain from server info if available (like LDAP path)
-			try:
-				server_domain = dn2domain(self.ldap_server.info.other["defaultNamingContext"][0])
+				server_domain = self._server_domain_from_info(self.ldap_server)
 				if server_domain:
 					self.domain = server_domain
-			except Exception:
-				pass
+				return self.ldap_server, self.ldap_session
+			except (ldap3.core.exceptions.LDAPSocketOpenError, ConnectionResetError) as tls_error:
+				last_error = tls_error
+				if not self._is_tcp_connect_failure(tls_error):
+					try:
+						logging.debug('TLS handshake failed, retrying with legacy TLS 1.0')
+						self.ldap_server, self.ldap_session = _bind(self._ldaps_tls(legacy=True))
+						self.username = self._extract_username_from_whoami()
+						server_domain = self._server_domain_from_info(self.ldap_server)
+						if server_domain:
+							self.domain = server_domain
+						return self.ldap_server, self.ldap_session
+					except ConnectionSetupError:
+						raise
+					except Exception as legacy_error:
+						last_error = legacy_error
+
+				if getattr(self, '_explicit_tls_proto', False):
+					proto_label = 'LDAPS' if self.use_ldaps else 'GC-SSL'
+					raise ConnectionSetupError(
+						f"Failed to connect using explicitly requested {proto_label} (refusing plaintext downgrade): {last_error}"
+					) from last_error
+
+				if self.use_ldaps:
+					logging.debug('Error bind to LDAPS, trying LDAP')
+					if getattr(self, 'port', None) == 636:
+						self.port = None
+					self.set_proto("ldap")
+				elif self.use_gc_ldaps:
+					logging.debug('Error bind to GC ssl, trying GC')
+					if getattr(self, 'port', None) == 3269:
+						self.port = None
+					self.set_proto("gc")
+				return self.init_ldap_session(ldap_address=ldap_address, _retry_depth=_retry_depth + 1)
+		elif self.use_adws:
+			self.ldap_server, self.ldap_session = self.init_adws_session(target=target)
+			self._set_session_security_state()
+			server_domain = self._server_domain_from_info(self.ldap_server)
+			if server_domain:
+				self.domain = server_domain
 			return self.ldap_server, self.ldap_session
 		else:
 			self.ldap_server, self.ldap_session = _bind()
 			self.username = self._extract_username_from_whoami()
-			self.domain = dn2domain(self.ldap_server.info.other["defaultNamingContext"][0])
+			server_domain = self._server_domain_from_info(self.ldap_server)
+			if server_domain:
+				self.domain = server_domain
 			return self.ldap_server, self.ldap_session
 
-	def init_adws_session(self):
-		target = self.ldap_address
+	def init_adws_session(self, target=None):
+		target = target or self.ldap_address
 		# Kerberos needs FQDN for SPN construction; use resolved hostname when target is IP
 		if self.use_kerberos and is_ipaddress(target):
-			target = self.get_alt_server_info().get('dnsHostName', [target])[0]
+			target = self.get_alt_server_info(address=target).get('dnsHostName', [target])[0]
 		self.ldap_server, self.ldap_session = self.init_adws_connection(
 			target, self._bind_domain(), self.username, self.password, self.lmhash, self.nthash,
 			aesKey=self.auth_aes_key or '', kdcHost=self.kdcHost,
@@ -1769,15 +1878,15 @@ class CONNECTION:
 		logging.debug(f'Patching principal to {principal}')
 
 		from pyasn1.codec.der import decoder, encoder
-		from impacket.krb5.asn1 import TGS_REP, Ticket
+		from impacket.krb5.asn1 import TGS_REP, Ticket, seq_set_iter
 
 		# Code is ~~based on~~ stolen from https://github.com/SecureAuthCorp/impacket/pull/1256
 		tgs = creds.toTGS(principal)
 		decoded_st = decoder.decode(tgs['KDC_REP'], asn1Spec=TGS_REP())[0]
 		spn_part, realm_part = principal.rsplit('@', 1)
 		spn_service, spn_host = spn_part.split('/', 1)
-		decoded_st['ticket']['sname']['name-string'][0] = spn_service
-		decoded_st['ticket']['sname']['name-string'][1] = spn_host
+		seq_set_iter(decoded_st['ticket']['sname'], 'name-string', (spn_service, spn_host))
+		decoded_st['ticket']['sname']['name-type'] = constants.PrincipalNameType.NT_SRV_INST.value
 		decoded_st['ticket']['realm'] = realm_part
 
 		new_creds = Credential(data=creds.getData())
@@ -1802,7 +1911,7 @@ class CONNECTION:
 
 	def init_ldap_kerberos(self, target, tls=None, domain=None, username=None, password=None, lmhash=None, nthash=None, aesKey=None, kdcHost=None, sign_and_seal=None, channel_binding=None):
 		from impacket.krb5.ccache import CCache
-		from impacket.krb5.kerberosv5 import getKerberosTGT, getKerberosTGS
+		from powerview.lib.krb5.kerberosv5 import getKerberosTGT, getKerberosTGS
 		from impacket.krb5.types import Principal
 		from impacket.krb5 import constants
 		ldap_server_kwargs = {
@@ -1846,15 +1955,15 @@ class CONNECTION:
 
 			krbtgt_principal = f'krbtgt/{domain.upper()}@{domain.upper()}'
 			ldap_principal = f'ldap/{target.lower()}@{(service_domain or domain).upper()}'
-			krbtgt_creds = ccache.getCredential(krbtgt_principal, anySPN=True)
+			krbtgt_creds = ccache.getCredential(krbtgt_principal, anySPN=False)
 			ldap_creds = ccache.getCredential(ldap_principal, anySPN=True)
 			if krbtgt_creds is not None:
 				self.TGT = krbtgt_creds.toTGT()
 				logging.debug(f"Found TGT for {krbtgt_principal} in KRB5CCNAME, using as TGT")
-			elif ldap_creds is not None:
+			if ldap_creds is not None:
 				self.TGS = ldap_creds.toTGS(ldap_principal)
 				logging.debug(f"Found TGS for {ldap_principal} in KRB5CCNAME, using as TGS")
-			else:
+			if krbtgt_creds is None and ldap_creds is None:
 				logging.debug("No TGT or TGS found in KRB5CCNAME")
 		except FileNotFoundError as e:
 			logging.error(str(e))
@@ -1873,7 +1982,7 @@ class CONNECTION:
 		if ccache is None or self.TGS is None:
 			if not self.TGT:
 				if not username or not (password or nthash or lmhash or aesKey):
-					raise Exception("No Credentials provided. Can't request TGT without credentials.")
+					raise ConnectionSetupError("No Credentials provided. Can't request TGT without credentials.")
 
 				logging.debug(f'Requesting TGT for {username}@{domain.upper()}')
 
@@ -1948,6 +2057,7 @@ class CONNECTION:
 			if creds:
 				logging.debug('Alternative TGS found, patching SPN')
 				new_creds = self.patch_spn(creds, principal)
+				self.TGS = new_creds.toTGS(principal)
 				ccache.credentials.append(new_creds)
 
 		with tempfile.NamedTemporaryFile(delete=False) as temp_ccache:
@@ -1991,10 +2101,18 @@ class CONNECTION:
 				ldap_connection.bind()
 				channel_bound = use_ssl
 			except ldap3.core.exceptions.LDAPSocketOpenError as e:
+				try:
+					ldap_connection.unbind()
+				except Exception:
+					pass
 				if tls:
 					raise
 				raise ConnectionSetupError(f"LDAP socket open error: {str(e)}")
 			except ldap3.core.exceptions.LDAPStrongerAuthRequiredResult:
+				try:
+					ldap_connection.unbind()
+				except Exception:
+					pass
 				raise ConnectionSetupError(self._signing_required_error(ldap3.SASL))
 			except ldap3.core.exceptions.LDAPAuthMethodNotSupportedResult:
 				logging.warning("Server returns LDAPAuthMethodNotSupportedResult.")
@@ -2004,9 +2122,7 @@ class CONNECTION:
 				logging.warning("Falling back to the SPNEGO Kerberos bind")
 				channel_bound = self._kerberos_spnego_fallback(*fallback_args)
 			except Exception as e:
-				if self.stack_trace:
-					raise e
-				logging.warning(f"Unknown error: {e}. Falling back to the SPNEGO Kerberos bind")
+				logging.warning(f"Kerberos native GSSAPI bind failed ({e}). Falling back to the SPNEGO Kerberos bind")
 				channel_bound = self._kerberos_spnego_fallback(*fallback_args)
 
 			self._set_session_security_state(ldap_connection, channel_binding=channel_bound)
@@ -2152,10 +2268,15 @@ class CONNECTION:
 		finally:
 			connection.sasl_in_progress = False
 		if response[0]['result'] != 0:
-			raise Exception(response)
+			raise ConnectionSetupError(
+				f"Kerberos SPNEGO bind failed: {response[0].get('description') or response[0]}"
+			)
 
 		if seal:
-			context = accept_ap_rep(SPNEGO_NegTokenResp(response[0]['saslCreds'])['ResponseToken'], cipher, session_key, authenticator_time)
+			sasl_creds = response[0].get('saslCreds')
+			if not sasl_creds:
+				raise GSSError('Server did not return a Kerberos AP-REP token')
+			context = accept_ap_rep(SPNEGO_NegTokenResp(sasl_creds)['ResponseToken'], cipher, session_key, authenticator_time)
 			install_ldap_protection(connection, context, LDAP_SASL_BUFFER_SIZE)
 		else:
 			connection.session_security = None
@@ -2195,35 +2316,65 @@ class CONNECTION:
 		if self.ldap_user_dn:
 			ldap_connection_kwargs["sasl_credentials"] = f"dn:{self.ldap_user_dn}"
 
-		if not ldap_server_kwargs.get("use_ssl"):
+		if ldap_server_kwargs.get("use_ssl"):
+			ldap_connection_kwargs["auto_bind"] = ldap3.AUTO_BIND_NO_TLS
+		else:
 			ldap_connection_kwargs["auto_bind"] = ldap3.AUTO_BIND_TLS_BEFORE_BIND
 
+		ldap_session = None
 		try:
 			logging.debug('Connecting to LDAP with parameters:')
 			for k, v in ldap_connection_kwargs.items():
 				logging.debug(f'  {k}: {v}')
 			ldap_session = self._new_ldap3_connection(**ldap_connection_kwargs)
-			if ldap_session.closed:
-				ldap_session.open()
 		except ldap3.core.exceptions.LDAPInvalidCredentialsResult as e:
+			if ldap_session is not None:
+				try:
+					ldap_session.unbind()
+				except Exception:
+					pass
 			if CHANNEL_BINDING_ERROR in str(e):
 				message = "Server requires channel binding for this certificate bind"
 			else:
 				message = f"Schannel authentication failed: {str(e)}"
 			raise ConnectionSetupError(message)
 		except ldap3.core.exceptions.LDAPStrongerAuthRequiredResult as e:
+			if ldap_session is not None:
+				try:
+					ldap_session.unbind()
+				except Exception:
+					pass
 			raise ConnectionSetupError("LDAP signing is enforced by the server")
 		except ldap3.core.exceptions.LDAPInappropriateAuthenticationResult as e:
+			if ldap_session is not None:
+				try:
+					ldap_session.unbind()
+				except Exception:
+					pass
 			raise ConnectionSetupError(f"Certificate bind refused by the server: {(e.message or e.description or '').rstrip(chr(0)).strip()}")
 		except ldap3.core.exceptions.LDAPInvalidValueError as e:
+			if ldap_session is not None:
+				try:
+					ldap_session.unbind()
+				except Exception:
+					pass
 			logging.error(str(e))
 			raise ConnectionSetupError(str(e))
 		except Exception as e:
+			if ldap_session is not None:
+				try:
+					ldap_session.unbind()
+				except Exception:
+					pass
 			logging.error(f"Error during schannel authentication with error: {str(e)}")
 			raise ConnectionSetupError(f"Schannel authentication failed: {str(e)}")
 
 		if ldap_session.result is not None and ldap_session.result.get("result", 0) != 0:
 			logging.error(f"AuthError: {ldap_session.result}")
+			try:
+				ldap_session.unbind()
+			except Exception:
+				pass
 			raise ConnectionSetupError(f"Authentication error: {ldap_session.result}")
 
 		self._set_session_security_state(ldap_session)
@@ -2234,7 +2385,7 @@ class CONNECTION:
 
 		adws_server_kwargs = {
 			"host": target,
-			"port": 9389,
+			"port": getattr(self, "port", None) or 9389,
 			"formatter": self._get_formatter()
 		}
 		adws_server = adws.Server(**adws_server_kwargs)
@@ -2323,6 +2474,7 @@ class CONNECTION:
 		elif password is not None:
 			ldap_connection_kwargs["password"] = password
 		
+		ldap_session = None
 		try:
 			logging.debug('Connecting to LDAP with parameters:')
 			for k, v in ldap_connection_kwargs.items():
@@ -2338,10 +2490,11 @@ class CONNECTION:
 		except ldap3.core.exceptions.LDAPInvalidCredentialsResult as e:
 			logging.debug("Server returns invalidCredentials")
 			result_str = str(getattr(ldap_session, 'result', ''))
-			try:
-				ldap_session.unbind()
-			except Exception:
-				pass
+			if ldap_session is not None:
+				try:
+					ldap_session.unbind()
+				except Exception:
+					pass
 			if CHANNEL_BINDING_ERROR in result_str:
 				if "channel_binding" in security:
 					logging.warning("Server rejected the channel binding token. Retrying without channel binding")
@@ -2353,13 +2506,33 @@ class CONNECTION:
 					return self.init_ldap_connection(**retry_kwargs)
 				raise ConnectionSetupError(self._channel_binding_required_error())
 		except ldap3.core.exceptions.LDAPStrongerAuthRequiredResult as e:
+			if ldap_session is not None:
+				try:
+					ldap_session.unbind()
+				except Exception:
+					pass
 			raise ConnectionSetupError(self._signing_required_error(auth_method))
 		except (ldap3.core.exceptions.LDAPInappropriateAuthenticationResult, ldap3.core.exceptions.LDAPUnwillingToPerformResult) as e:
+			if ldap_session is not None:
+				try:
+					ldap_session.unbind()
+				except Exception:
+					pass
 			raise ConnectionSetupError(f"Bind refused by the server: {(e.message or e.description or '').rstrip(chr(0)).strip()}")
 		except ldap3.core.exceptions.LDAPInvalidValueError as e:
+			if ldap_session is not None:
+				try:
+					ldap_session.unbind()
+				except Exception:
+					pass
 			logging.error(str(e))
 			raise ConnectionSetupError(str(e))
 		except ldap3.core.exceptions.LDAPOperationsErrorResult as e:
+			if ldap_session is not None:
+				try:
+					ldap_session.unbind()
+				except Exception:
+					pass
 			logging.error(f"Failed to bind with error: {str(e)}")
 			raise ConnectionSetupError(f"Failed to bind: {str(e)}")
 

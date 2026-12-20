@@ -25,8 +25,8 @@ class KerberosRecoveryTests(unittest.TestCase):
             patch.dict('os.environ', {}, clear=True),
             patch('impacket.krb5.ccache.CCache') as cache_type,
             patch('powerview.utils.connections.ldap3.Server'),
-            patch('impacket.krb5.kerberosv5.getKerberosTGT') as get_tgt,
-            patch('impacket.krb5.kerberosv5.getKerberosTGS') as get_tgs,
+            patch('powerview.lib.krb5.kerberosv5.getKerberosTGT') as get_tgt,
+            patch('powerview.lib.krb5.kerberosv5.getKerberosTGS') as get_tgs,
         ):
             cache = cache_type.return_value
             cache.getCredential.side_effect = RuntimeError('cache ready')

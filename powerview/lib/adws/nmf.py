@@ -416,7 +416,7 @@ class NMFConnection:
 			if isinstance(got, NMFFault):
 				raise ConnectionError(got["fault"])
 			raise ConnectionError(
-				f"Unexpected server response.  Expected  {expected['record_type']}, got {got['record_type']}"
+				f"Unexpected server response. Expected {expected.__name__}, got {got['record_type']}"
 			)
 
 	def _upgrade(self):
@@ -460,7 +460,7 @@ class NMFConnection:
 		NMFPreamble(
 			version=(1, 0),
 			mode=self._mode,
-			via=f"net.tcp://{self._fqdn}:9389/ActiveDirectoryWebServices/{resource}",
+			via=f"net.tcp://{self._fqdn}:{self._port}/ActiveDirectoryWebServices/{resource}",
 			encoding=self._encoding,
 		).send(self._transport)
 
@@ -523,6 +523,8 @@ class NMFConnection:
 		}
 
 		data: bytes = self._transport.recv(4096)
+		if not data:
+			raise ConnectionError("ADWS connection closed by server")
 
 		record_type: int = data[0]
 

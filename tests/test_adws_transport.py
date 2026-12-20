@@ -73,6 +73,38 @@ class ADWSTransportTests(unittest.TestCase):
             with self.subTest(offset=offset), self.assertRaises(LDAPSignatureVerificationFailedError):
                 self.receiver(bytes(damaged))._recv()
 
+    def test_replayed_ntlm_frame_is_rejected(self):
+        frame = self.frames([b'response'])
+        receiver = self.receiver(frame + frame)
+        self.assertEqual(receiver._recv(), b'response')
+        with self.assertRaises(LDAPSignatureVerificationFailedError):
+            receiver._recv()
+
+    def test_nmf_unexpected_record_and_eof_raise_connection_error(self):
+        from powerview.lib.adws.nmf import NMFConnection, NMFSizedEnvelope, NMFEnd
+        nmf = NMFConnection.__new__(NMFConnection)
+        with self.assertRaisesRegex(ConnectionError, 'NMFSizedEnvelope'):
+            nmf._throw_if_not(NMFSizedEnvelope, NMFEnd())
+        nmf._transport = FragmentedSocket(b'')
+        with self.assertRaises(ConnectionError):
+            nmf._recv()
+
+    def test_nns_kerberos_error_raises_adws_error_not_system_exit(self):
+        from powerview.lib.adws.error import ADWSError
+        from powerview.lib.adws.nns import MessageID, NNS_handshake
+        nns = NNS.__new__(NNS)
+        nns._sock = FragmentedSocket(b'')
+        nns._username, nns._password, nns._domain = 'alice', 'secret', 'example.test'
+        nns._lm, nns._nt, nns._aesKey = '', '', ''
+        nns._TGT, nns._fqdn, nns._kdcHost, nns._no_pass = None, 'dc.test', None, False
+        nns._cached_tgt = None
+        err_pkt = NNS_handshake(MessageID.ERROR, 1, 0, b'\x00\x00\x00\x00')
+        with patch('powerview.lib.krb5.kerberosv5.getKerberosType1', return_value=(None, None, b'blob')), \
+                patch.object(NNS_handshake, 'send'), \
+                patch.object(nns, '_recv_handshake', return_value=err_pkt):
+            with self.assertRaises(ADWSError):
+                nns.auth_kerberos()
+
     def test_envelope_can_span_multiple_sealed_frames(self):
         receiver = self.receiver(self.frames([b'\x06\x08part', b'ial!']))
         self.assertEqual(receiver.recv(), b'\x06\x08partial!')
