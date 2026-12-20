@@ -1553,7 +1553,7 @@ def setup_tools(mcp, powerview_instance):
 					return _format_mcp_response(error="FQDN must be used for kerberos authentication")
 			else:
 				if is_fqdn:
-					host = host2ip(host, powerview_instance.nameserver, 3, True, 
+					host = host2ip(host, powerview_instance.nameserver, 3,
 							use_system_ns=powerview_instance.use_system_nameserver)
 
 			if not host:

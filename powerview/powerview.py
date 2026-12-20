@@ -392,20 +392,26 @@ class PowerView:
 		if not host_inp:
 			return None
 		host = host_inp
+		domain = getattr(self, 'domain', None)
 		if not is_ipaddress(host):
-			if server and server.casefold() != self.domain.casefold():
+			if server and (not domain or server.casefold() != domain.casefold()):
 				if host.casefold() != server.casefold() and not host.casefold().endswith(f".{server.casefold()}"):
 					host = f"{host}.{server}"
-			else:
+			elif domain:
 				if not is_valid_fqdn(host):
-					host = f"{host}.{self.domain}"
-		if self.use_kerberos:
+					host = f"{host}.{domain}"
+		if getattr(self, 'use_kerberos', False):
 			if is_ipaddress(host):
 				logging.error('FQDN must be used for kerberos')
 				return None
 			return host
 		if is_valid_fqdn(host):
-			return host2ip(host, self.nameserver, 3, True, use_system_ns=self.use_system_nameserver)
+			return host2ip(
+				host,
+				getattr(self, 'nameserver', None),
+				3,
+				use_system_ns=getattr(self, 'use_system_nameserver', False),
+			)
 		return host
 
 	def get_domain_powerview(self, domain, max_retries=3):
@@ -754,11 +760,10 @@ class PowerView:
 		identity = identity_values[0] if identity_values else None
 
 		if computer_name is None:
-			#computer_name = host2ip(self.get_server_dns(), self.nameserver, 3, True, use_system_ns=self.use_system_nameserver, type=list)
 			computer_name = self.get_server_dns()
 
-		if is_ipaddress(computer_name) and self.use_kerberos:
-			logging.error("[Get-LocalUser] Use FQDN when using kerberos")
+		computer_name = self._resolve_host(computer_name)
+		if not computer_name:
 			return
 
 		samrobj = SamrObject(
@@ -2536,7 +2541,11 @@ class PowerView:
 			logging.error("[Get-DomainGPOLocalGroup] No GPO object found")
 			return
 
-		smb_host = host2ip(self.dc_ip, self.nameserver, 3, True, use_system_ns=self.use_system_nameserver) if not self.use_kerberos else self.dc_ip
+		smb_host = (
+			getattr(self, 'dc_dnshostname', None) or self.dc_ip
+			if self.use_kerberos
+			else host2ip(self.dc_ip, self.nameserver, 3, use_system_ns=self.use_system_nameserver)
+		)
 		conn = self.conn.init_smb_session(smb_host)
 		share = 'sysvol'
 
@@ -2612,7 +2621,11 @@ class PowerView:
 			return
 
 		# Single SMB connection for all GPOs (same DC, same SYSVOL share)
-		smb_host = host2ip(self.dc_ip, self.nameserver, 3, True, use_system_ns=self.use_system_nameserver) if not self.use_kerberos else self.dc_ip
+		smb_host = (
+			getattr(self, 'dc_dnshostname', None) or self.dc_ip
+			if self.use_kerberos
+			else host2ip(self.dc_ip, self.nameserver, 3, use_system_ns=self.use_system_nameserver)
+		)
 		conn = self.conn.init_smb_session(smb_host)
 		share = 'sysvol'
 
@@ -3296,7 +3309,7 @@ class PowerView:
 				probe = SCCM(target)
 				probe.check_datalib_endpoint()
 				if not probe.http_enabled():
-					address = host2ip(target, self.nameserver, 3, True, use_system_ns=self.use_system_nameserver)
+					address = host2ip(target, self.nameserver, 3, use_system_ns=self.use_system_nameserver)
 					if address and address != target:
 						probe = SCCM(address)
 						probe.check_datalib_endpoint()
@@ -3354,7 +3367,7 @@ class PowerView:
 					continue
 
 				# resolve target name to IP
-				target_ip = host2ip(target_name, self.nameserver, 3, True, use_system_ns=self.use_system_nameserver)
+				target_ip = host2ip(target_name, self.nameserver, 3, use_system_ns=self.use_system_nameserver)
 
 				web_enrollment = ca_fetch.check_web_enrollment(target_name)
 
@@ -3820,7 +3833,7 @@ class PowerView:
 		
 		if not self.use_kerberos:
 			logging.debug("[Add-DomainGPO] Resolving hostname to IP")
-			dc = host2ip(dc, self.nameserver, 3, True, use_system_ns=self.use_system_nameserver)
+			dc = host2ip(dc, self.nameserver, 3, use_system_ns=self.use_system_nameserver)
 		if not dc:
 			logging.error("[Add-DomainGPO] Failed to resolve domain controller address")
 			return False
@@ -6699,7 +6712,6 @@ class PowerView:
 
 	def find_localadminaccess(self, computer=None, username=None, password=None, domain=None, nthash=None, lmhash=None, no_cache=False, no_resolve=False, args=None):
 		import concurrent.futures
-		host_entries = []
 		computer = args.computer if hasattr(args, 'computer') and args.computer else computer
 		no_resolve = args.no_resolve if hasattr(args, 'no_resolve') and args.no_resolve else no_resolve
 		username, password, domain, lmhash, nthash = self._extract_alt_creds(username, password, domain, lmhash, nthash, args)
@@ -6716,22 +6728,22 @@ class PowerView:
 					return {'address': entry, 'hostname': entry}
 				if not is_valid_fqdn(entry):
 					entry = f"{entry}.{self.domain}"
-				if no_resolve:
-					logging.debug(f"[Find-LocalAdminAccess] Skipping hostname resolution for {entry}")
+				if no_resolve or self.use_kerberos:
+					logging.debug(f"[Find-LocalAdminAccess] Skipping IP resolution for {entry}")
 					ip = entry
 				else:
-					ip = host2ip(entry, self.nameserver, 3, True, use_system_ns=self.use_system_nameserver)
-				
+					ip = host2ip(entry, self.nameserver, 3, use_system_ns=self.use_system_nameserver, no_prompt=True)
+				if not ip:
+					return None
 				return {
 					'address': ip,
 					'hostname': entry
 				}
 			except Exception:
 				return None
+		candidate_hosts = []
 		if computer:
-			resolved = resolve_host(computer.lower())
-			if resolved:
-				host_entries.append(resolved)
+			candidate_hosts.append(computer.lower())
 		else:
 			entries = self.get_domaincomputer(properties=['dnsHostName'], no_cache=no_cache)
 			for entry in entries:
@@ -6740,18 +6752,18 @@ class PowerView:
 					dnshostname = dnshostname[0] if dnshostname else ''
 				dnshostname = dnshostname.lower()
 				if dnshostname:
-					resolved = resolve_host(dnshostname)
-					if resolved:
-						host_entries.append(resolved)
+					candidate_hosts.append(dnshostname)
 		results = []
-		def check_admin(ent):
+		current_username = username or self.conn.username
+		current_password = password or self.conn.password
+		current_domain = domain or self.conn.get_domain()
+		current_lmhash = lmhash or self.conn.lmhash
+		current_nthash = nthash or self.conn.nthash
+		def check_admin(raw_host):
 			try:
-				# Use provided creds if available, otherwise use current connection context
-				current_username = username or self.conn.username
-				current_password = password or self.conn.password
-				current_domain = domain or self.conn.get_domain()
-				current_lmhash = lmhash or self.conn.lmhash
-				current_nthash = nthash or self.conn.nthash
+				ent = resolve_host(raw_host)
+				if not ent:
+					return None
 
 				smbconn = self.conn.init_smb_session(
 					ent['address'] if is_ipaddress(ent['address']) else ent['hostname'],
@@ -6776,10 +6788,10 @@ class PowerView:
 					}
 				}
 			except Exception as e:
-				logging.debug(f"[Find-LocalAdminAccess] Failed to connect/check admin on {ent['hostname']}: {str(e)}")
+				logging.debug(f"[Find-LocalAdminAccess] Failed to connect/check admin on {raw_host}: {str(e)}")
 				return None
 		with concurrent.futures.ThreadPoolExecutor(max_workers=max_threads) as executor:
-			future_to_host = {executor.submit(check_admin, ent): ent for ent in host_entries}
+			future_to_host = {executor.submit(check_admin, host): host for host in candidate_hosts}
 			for future in concurrent.futures.as_completed(future_to_host):
 				res = future.result()
 				if res:
@@ -6788,8 +6800,8 @@ class PowerView:
 
 	def get_regloggedon(self, computer_name, port=445, args=None):
 		entries = list()
-		if is_ipaddress(computer_name) and self.use_kerberos:
-			logging.error("[Get-NetLoggedOn] Use FQDN when using kerberos")
+		computer_name = self._resolve_host(computer_name)
+		if not computer_name:
 			return
 
 		_rrp = RemoteOperations(
@@ -6877,10 +6889,11 @@ class PowerView:
 			entries = []
 			users = set()
 
+			computer_addr = host2ip(computer_name, self.nameserver, 3, use_system_ns=self.use_system_nameserver)
 			for i in resp['UserInfo']['WkstaUserInfo']['Level1']['Buffer']:
 				if i['wkui1_username'][-2] == '$':
 					continue
-				users.add((host2ip(computer_name, self.nameserver, 3, True, use_system_ns=self.use_system_nameserver), i['wkui1_logon_domain'][:-1], i['wkui1_username'][:-1], i['wkui1_oth_domains'][:-1], i['wkui1_logon_server'][:-1]))
+				users.add((computer_addr, i['wkui1_logon_domain'][:-1], i['wkui1_username'][:-1], i['wkui1_oth_domains'][:-1], i['wkui1_logon_server'][:-1]))
 			for user in list(users):
 				entries.append({
 					"attributes": {

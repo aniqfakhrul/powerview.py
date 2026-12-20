@@ -3,6 +3,7 @@ import sys
 import base64
 import threading
 from collections import abc
+from functools import lru_cache
 import ldap3
 import ipaddress
 import uuid
@@ -18,7 +19,6 @@ from ldap3.utils.conv import escape_filter_chars, unescape_filter_chars
 from ldap3.utils.dn import parse_dn
 import re
 import configparser
-import validators
 import random
 import socket
 import time
@@ -357,11 +357,15 @@ def modify_entry(entry, new_attributes=None, remove=None):
 
 	return {"attributes": entries}
 
+_FQDN_RE = re.compile(
+	r'^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$'
+)
+
+@lru_cache(maxsize=4096)
 def is_valid_fqdn(hostname: str) -> bool:
-	if validators.domain(hostname):
-		return True
-	else:
+	if not isinstance(hostname, str) or not hostname:
 		return False
+	return bool(_FQDN_RE.match(hostname))
 
 def is_valid_sid(sid_string):
 	"""
@@ -493,6 +497,7 @@ _SID_PATTERN = re.compile(r"^S-\d+(-\d+){1,}$")
 def is_sid(value: str) -> bool:
 	return isinstance(value, str) and bool(_SID_PATTERN.match(value))
 
+@lru_cache(maxsize=1)
 def is_proxychains():
 	"""
 	Check if current process is running under proxychains
@@ -514,28 +519,85 @@ def is_proxychains():
 	
 	return False
 
-def get_principal_dc_address(domain, nameserver=None, dns_tcp=True, use_system_ns=True, resolve_ip=True):
-	domain = str(domain)
-	if domain in STORED_ADDR:
-		return STORED_ADDR[domain]
+_DNS_LOCK = threading.RLock()
+_DNS_A_CACHE = {}    # (hostname, ns_key) -> (expires_at, list[str] | None)
+_DNS_DC_CACHE = {}   # (domain, ns_key) -> (expires_at, str | None)
+_DNS_PTR_CACHE = {}  # (ip, ns_key) -> (expires_at, str | None)
+_DNS_RESOLVERS = {}  # (nameserver, use_system_ns) -> dns.resolver.Resolver
+_DNS_POSITIVE_TTL = 300.0
+_DNS_NEGATIVE_TTL = 30.0
+_DNS_MAX_CACHE_ENTRIES = 4096
 
-	dnsresolver = None
-	if use_system_ns:
-		logging.debug(f"Using host's resolver to find domain controller for {domain}")
-		dnsresolver = resolver.Resolver()
-	elif nameserver:
-		logging.debug(f"Querying domain controller for {domain} from DNS server {nameserver}")
-		dnsresolver = resolver.Resolver(configure=False)
-		dnsresolver.nameservers = [nameserver]
-	else:
+def clear_dns_cache():
+	with _DNS_LOCK:
+		_DNS_A_CACHE.clear()
+		_DNS_DC_CACHE.clear()
+		_DNS_PTR_CACHE.clear()
+		_DNS_RESOLVERS.clear()
+		STORED_ADDR.clear()
+		KNOWN_HOSTNAME.clear()
+
+def _dns_cache_get(cache, key):
+	now = time.monotonic()
+	with _DNS_LOCK:
+		entry = cache.get(key)
+		if entry is None:
+			return False, None
+		expires_at, value = entry
+		if now >= expires_at:
+			cache.pop(key, None)
+			return False, None
+		return True, value
+
+def _dns_cache_set(cache, key, value, positive=True):
+	ttl = _DNS_POSITIVE_TTL if positive else _DNS_NEGATIVE_TTL
+	expires_at = time.monotonic() + ttl
+	with _DNS_LOCK:
+		if len(cache) >= _DNS_MAX_CACHE_ENTRIES and key not in cache:
+			cache.pop(next(iter(cache)), None)
+		cache[key] = (expires_at, value)
+
+def _get_dns_resolver(nameserver=None, use_system_ns=True):
+	ns_key = ('system', None) if use_system_ns else ('custom', nameserver)
+	with _DNS_LOCK:
+		res = _DNS_RESOLVERS.get(ns_key)
+		if res is None:
+			if use_system_ns:
+				res = resolver.Resolver()
+			elif nameserver:
+				res = resolver.Resolver(configure=False)
+				res.nameservers = [nameserver]
+			else:
+				return None, ns_key
+			_DNS_RESOLVERS[ns_key] = res
+		return res, ns_key
+
+def get_principal_dc_address(domain, nameserver=None, dns_tcp=None, use_system_ns=True, resolve_ip=True):
+	domain = str(domain).strip().rstrip('.')
+	domain_lower = domain.lower()
+	use_tcp = is_proxychains() if dns_tcp is None else bool(dns_tcp)
+
+	dnsresolver, ns_key = _get_dns_resolver(nameserver, use_system_ns)
+	if dnsresolver is None:
 		logging.debug(f"Proxy-compatible mode: Returning domain '{domain}' without DC resolution")
 		return domain
 
+	if use_system_ns:
+		logging.debug(f"Using host's resolver to find domain controller for {domain}")
+	else:
+		logging.debug(f"Querying domain controller for {domain} from DNS server {nameserver}")
+
+	cache_key = (domain_lower, ns_key)
+	found, cached_dc = _dns_cache_get(_DNS_DC_CACHE, cache_key)
+	if found and cached_dc:
+		if resolve_ip:
+			return host2ip(cached_dc, nameserver, 3, use_tcp, use_system_ns, no_prompt=True)
+		return cached_dc
+
 	basequery = f'_ldap._tcp.pdc._msdcs.{domain}'
-	dnsresolver.lifetime = float(3)
 
 	try:
-		q = dnsresolver.resolve(basequery, 'SRV', tcp=dns_tcp)
+		q = dnsresolver.resolve(basequery, 'SRV', tcp=use_tcp, lifetime=3.0)
 
 		if str(q.qname).lower().startswith('_ldap._tcp.pdc._msdcs'):
 			ad_domain = str(q.qname).lower().removeprefix("_ldap._tcp.pdc._msdcs.").removesuffix(".")
@@ -545,8 +607,9 @@ def get_principal_dc_address(domain, nameserver=None, dns_tcp=True, use_system_n
 		for r in q:
 			dc = str(r.target).removesuffix('.')
 		if dc:
+			_dns_cache_set(_DNS_DC_CACHE, cache_key, dc, positive=True)
 			if resolve_ip:
-				return host2ip(dc, nameserver, 3, dns_tcp, use_system_ns)
+				return host2ip(dc, nameserver, 3, use_tcp, use_system_ns, no_prompt=True)
 			return dc
 	except (resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.LifetimeTimeout, dns.resolver.NoNameservers) as e:
 		logging.debug(str(e))
@@ -554,15 +617,16 @@ def get_principal_dc_address(domain, nameserver=None, dns_tcp=True, use_system_n
 
 	try:
 		logging.debug("Querying all DCs")
-		q = dnsresolver.resolve(basequery.replace('pdc', 'dc'), 'SRV', tcp=dns_tcp)
+		q = dnsresolver.resolve(basequery.replace('pdc', 'dc'), 'SRV', tcp=use_tcp, lifetime=3.0)
 		dc = None
 		for r in q:
 			dc = str(r.target).rstrip('.')
 			logging.debug('Found AD Domain: %s' % dc)
 
 		if dc:
+			_dns_cache_set(_DNS_DC_CACHE, cache_key, dc, positive=True)
 			if resolve_ip:
-				return host2ip(dc, nameserver, 3, dns_tcp, use_system_ns)
+				return host2ip(dc, nameserver, 3, use_tcp, use_system_ns, no_prompt=True)
 			return dc
 	except (resolver.NXDOMAIN, dns.resolver.NoAnswer, Exception) as e:
 		logging.debug(f"Error resolving DC address: {str(e)}")
@@ -571,7 +635,7 @@ def get_principal_dc_address(domain, nameserver=None, dns_tcp=True, use_system_n
 	logging.debug("DC resolution failed, attempting direct domain resolution")
 	if not resolve_ip:
 		return domain
-	answer = host2ip(domain, nameserver, 3, dns_tcp, use_system_ns)
+	answer = host2ip(domain, nameserver, 3, use_tcp, use_system_ns, no_prompt=True)
 	if not answer:
 		raise resolver.NXDOMAIN(f"Failed to resolve DC address for domain {domain}")
 	return answer
@@ -628,45 +692,49 @@ def get_system_nameserver():
 	nameservers = resolver.get_default_resolver().nameservers
 	return nameservers[0] if nameservers else None
 
-def host2ip(hostname, nameserver=None, dns_timeout=10, dns_tcp=True, use_system_ns=True, type=str, no_prompt=False):
+def host2ip(hostname, nameserver=None, dns_timeout=10, dns_tcp=None, use_system_ns=True, type=str, no_prompt=False):
 	if is_ipaddress(hostname):
-		return hostname
+		return [hostname] if type is list else hostname
 
 	hostname = str(hostname).lower()
+	use_tcp = is_proxychains() if dns_tcp is None else bool(dns_tcp)
 
-	if hostname in list(STORED_ADDR.keys()):
-		return STORED_ADDR[hostname]
+	dnsresolver, ns_key = _get_dns_resolver(nameserver, use_system_ns)
+	cache_key = (hostname, ns_key)
 
-	if hostname in list(KNOWN_HOSTNAME.keys()):
-		logging.debug(f"Using cached IP for {hostname}: {KNOWN_HOSTNAME[hostname]}")
-		return KNOWN_HOSTNAME[hostname]
+	found, cached_addrs = _dns_cache_get(_DNS_A_CACHE, cache_key)
+	if found:
+		if not cached_addrs:
+			return None
+		return list(cached_addrs) if type is list else cached_addrs[0]
 
-	dnsresolver = None
+	if dnsresolver is None:
+		logging.debug(f"Proxy-compatible mode: Returning hostname '{hostname}' without resolution")
+		return [hostname] if type is list else hostname
+
 	if use_system_ns:
 		logging.debug(f"Using host's resolver to resolve {hostname}")
-		dnsresolver = resolver.Resolver()
-	elif nameserver:
-		logging.debug(f"Querying {hostname} from DNS server {nameserver}")
-		dnsresolver = resolver.Resolver(configure=False)
-		dnsresolver.nameservers = [nameserver]
 	else:
-		logging.debug(f"Proxy-compatible mode: Returning hostname '{hostname}' without resolution")
-		return hostname
+		logging.debug(f"Querying {hostname} from DNS server {nameserver}")
 
-	dnsresolver.lifetime = float(dns_timeout)
 	try:
-		q = dnsresolver.resolve(hostname, 'A', tcp=dns_tcp)
-		addr = []
-		ip = None
+		q = dnsresolver.resolve(hostname, 'A', tcp=use_tcp, lifetime=float(dns_timeout))
+		addr = [r.address for r in q]
 
-		for r in q:
-			addr.append(r.address)
+		if not addr:
+			_dns_cache_set(_DNS_A_CACHE, cache_key, None, positive=False)
+			logging.error(f"No address records found for {hostname}")
+			return None
 
 		if len(addr) == 1:
-			STORED_ADDR[hostname] = addr[0]
-			KNOWN_HOSTNAME[hostname] = addr[0]
-			ip = addr[0] 
-		elif len(addr) > 1 and type is str:
+			ip = addr[0]
+		elif type is list:
+			logging.debug(f"Multiple IPs found for {hostname}: {', '.join(addr)}")
+			_dns_cache_set(_DNS_A_CACHE, cache_key, list(addr), positive=True)
+			with _DNS_LOCK:
+				KNOWN_HOSTNAME[hostname] = addr[0]
+			return addr
+		else:
 			if no_prompt or not sys.stdin.isatty() or threading.current_thread() is not threading.main_thread():
 				logging.debug(f"Multiple IPs found. Selecting first IP for {hostname}: {addr[0]}")
 				ip = addr[0]
@@ -686,23 +754,24 @@ def host2ip(hostname, nameserver=None, dns_timeout=10, dns_tcp=True, use_system_
 					except Exception:
 						pass
 				ip = addr[c_key]
+			# Put selected IP first so subsequent str lookups return the chosen address
+			if ip != addr[0]:
+				addr = [ip] + [a for a in addr if a != ip]
+
+		_dns_cache_set(_DNS_A_CACHE, cache_key, list(addr), positive=True)
+		with _DNS_LOCK:
+			STORED_ADDR[hostname] = ip
 			KNOWN_HOSTNAME[hostname] = ip
-		elif len(addr) > 1 and type is list:
-			logging.debug(f"Multiple IPs found for {hostname}: {', '.join(addr)}")
-			KNOWN_HOSTNAME[hostname] = addr[0]
-			return addr
-		else:
-			logging.error(f"No address records found for {hostname}")
-			return None
 
 		logging.debug(f"Resolved {hostname} to {ip}")
-		return ip
+		return list(addr) if type is list else ip
 
 	except (resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.exception.Timeout, dns.resolver.NoNameservers) as e:
+		_dns_cache_set(_DNS_A_CACHE, cache_key, None, positive=False)
 		logging.debug("Resolution failed for %s: %s", hostname, e)
 		return None
 
-def ip2host(ip, nameserver=None, timeout=5):
+def ip2host(ip, nameserver=None, timeout=5, dns_tcp=None, use_system_ns=False):
 	"""
 	Perform reverse DNS lookup on an IP using a specific DNS server.
 
@@ -710,21 +779,29 @@ def ip2host(ip, nameserver=None, timeout=5):
 		ip (str): The IP address to reverse-resolve.
 		nameserver (str): Optional DNS server to query (e.g., a Domain Controller).
 		timeout (int): Query timeout in seconds.
+		dns_tcp (bool | None): Force TCP if True, UDP if False, auto (proxychains) if None.
+		use_system_ns (bool): Use system resolver when nameserver is not provided.
 
 	Returns:
 		str or None: The resolved hostname, or None if lookup fails.
 	"""
+	effective_system_ns = use_system_ns or not nameserver
+	use_tcp = is_proxychains() if dns_tcp is None else bool(dns_tcp)
+	res, ns_key = _get_dns_resolver(nameserver, effective_system_ns)
+	cache_key = (str(ip), ns_key)
+	found, cached_host = _dns_cache_get(_DNS_PTR_CACHE, cache_key)
+	if found:
+		return cached_host
+	if res is None:
+		return None
 	try:
 		rev_name = dns.reversename.from_address(ip)
-		if nameserver:
-			res = dns.resolver.Resolver(configure=False)
-			res.nameservers = [nameserver]
-		else:
-			res = dns.resolver.Resolver()
-		res.lifetime = timeout
-		answer = res.resolve(rev_name, "PTR")
-		return str(answer[0]).rstrip('.')
+		answer = res.resolve(rev_name, "PTR", tcp=use_tcp, lifetime=float(timeout))
+		hostname = str(answer[0]).rstrip('.')
+		_dns_cache_set(_DNS_PTR_CACHE, cache_key, hostname, positive=True)
+		return hostname
 	except Exception as e:
+		_dns_cache_set(_DNS_PTR_CACHE, cache_key, None, positive=False)
 		logging.debug(f"Reverse DNS lookup failed for {ip}: {e}")
 		return None
 

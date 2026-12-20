@@ -1072,6 +1072,8 @@ class CONNECTION:
 				new_conn._explicit_tls_proto = getattr(self, '_explicit_tls_proto', False)
 				new_conn.sign_and_seal = getattr(self, 'sign_and_seal', True)
 				new_conn.channel_binding = getattr(self, 'channel_binding', True)
+				new_conn.nameserver = getattr(self, 'nameserver', None)
+				new_conn.use_system_ns = getattr(self, 'use_system_ns', False)
 				new_conn.port = getattr(self, 'port', None)
 				new_conn.obfuscation = self.obfuscation
 
@@ -1079,8 +1081,19 @@ class CONNECTION:
 				if not updated_addr:
 					raise ConnectionSetupError(f"Failed to resolve LDAP address for domain {domain}")
 				if new_conn.use_kerberos:
-					new_conn.dc_ip = None
-					new_conn.kdcHost = None
+					kdc_ip = None
+					if new_conn.nameserver and is_valid_fqdn(updated_addr):
+						kdc_ip = host2ip(
+							updated_addr,
+							nameserver=new_conn.nameserver,
+							dns_timeout=3,
+							use_system_ns=new_conn.use_system_ns,
+							no_prompt=True
+						)
+						if not (kdc_ip and is_ipaddress(kdc_ip)):
+							kdc_ip = None
+					new_conn.dc_ip = kdc_ip
+					new_conn.kdcHost = kdc_ip
 				elif is_ipaddress(updated_addr):
 					new_conn.dc_ip = updated_addr
 
