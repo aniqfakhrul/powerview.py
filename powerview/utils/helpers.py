@@ -160,46 +160,56 @@ def get_user_sids(domain_sid, objectsid, ldap_session=None):
 
 	if ldap_session:
 		try:
-			# Get user DN and search for nested groups in one LDAP query
+			from ldap3.protocol.formatters.formatters import format_sid
 			base_dn = ldap_session.server.info.other["defaultNamingContext"][0]
-			
-			# Search for user DN and nested groups in one query
-			search_filter = (
-				f"(&(objectSid={objectsid})(|(objectClass=user)(objectClass=group)))"
-			)
-			
-			# Search for direct group memberships
+			search_filter = f"(&(objectSid={escape_filter_chars(objectsid)})(|(objectClass=user)(objectClass=group)))"
+
 			entries = ldap_session.extend.standard.paged_search(
 				search_base=base_dn,
 				search_filter=search_filter,
-				attributes=['distinguishedName', 'memberOf', 'objectSid'],
+				attributes=['distinguishedName', 'objectSid'],
 				search_scope='SUBTREE',
-				paged_size = 1000,
+				paged_size=1000,
 				generator=True
 			)
 
-			for _entries in entries:
-				attributes = _entries.get('attributes', {})
-				# Check if objectSid is in attributes
-				if 'objectSid' in attributes:
-					user_sids.add(str(attributes.get('objectSid')))
-				# Check if memberOf is in attributes
-				if 'memberOf' in attributes:
-					if not isinstance(attributes.get('memberOf'), list):
-						attributes['memberOf'] = [attributes.get('memberOf')]
-					for group_dn in attributes.get('memberOf'):
-						group_entries = ldap_session.extend.standard.paged_search(
-							search_base=group_dn,
-							search_filter='(objectClass=*)',
-							attributes=['objectSid'],
-							search_scope='BASE',
-							paged_size = 1000,
-							generator=True
-						)
-						for _entries in group_entries:
-							group_attributes = _entries.get('attributes', {})
-							if 'objectSid' in group_attributes:
-								user_sids.add(str(group_attributes.get('objectSid')))
+			target_dn = None
+			for entry in entries:
+				attributes = entry.get('attributes', {})
+				if 'objectSid' in attributes and attributes['objectSid']:
+					sid_val = attributes['objectSid']
+					if isinstance(sid_val, list):
+						sid_val = sid_val[0]
+					user_sids.add(format_sid(sid_val) if isinstance(sid_val, (bytes, bytearray)) else str(sid_val))
+				dn = entry.get('dn') or attributes.get('distinguishedName')
+				if isinstance(dn, list):
+					dn = dn[0] if dn else None
+				if dn:
+					target_dn = dn
+					break
+
+			if target_dn:
+				# Single BASE search for constructed tokenGroups returns the full transitive
+				# security group SID closure (including nested and primary groups).
+				token_entries = ldap_session.extend.standard.paged_search(
+					search_base=target_dn,
+					search_filter='(objectClass=*)',
+					attributes=['tokenGroups'],
+					search_scope='BASE',
+					paged_size=1000,
+					generator=True
+				)
+				for token_entry in token_entries:
+					token_attrs = token_entry.get('attributes', {})
+					raw_token_attrs = token_entry.get('raw_attributes', {})
+					token_groups = token_attrs.get('tokenGroups') or raw_token_attrs.get('tokenGroups') or []
+					if not isinstance(token_groups, (list, tuple)):
+						token_groups = [token_groups]
+					for raw_sid in token_groups:
+						if isinstance(raw_sid, (bytes, bytearray)):
+							user_sids.add(format_sid(raw_sid))
+						elif raw_sid:
+							user_sids.add(str(raw_sid))
 		except Exception as e:
 			logging.warning(f"Failed to get group memberships: {str(e)}")
 

@@ -60,20 +60,143 @@ class Connection(object):
         # Add compatibility attributes for connection pooling
         self.nmf = None
         self._cached_tgt = None  # Cache TGT across reconnections
-                
+        self._channels = {}      # Per-endpoint persistent channels: resource -> (socket, NMFConnection)
+
+    @staticmethod
+    def _close_socket(sock):
+        if sock is None:
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _ensure_channel(self, resource):
+        """Switch to an existing live channel for `resource`, or open one without tearing down others."""
+        if self.resource == resource:
+            return
+
+        channels = getattr(self, '_channels', None)
+        if channels is None:
+            channels = {}
+            self._channels = channels
+
+        cached = channels.get(resource)
+        if cached is not None:
+            sock, nmf = cached
+            try:
+                nmf._sock.getpeername()
+                self.socket = sock
+                self.nmf = nmf
+                self.resource = resource
+                self.bound = True
+                self.closed = False
+                return
+            except (OSError, AttributeError):
+                channels.pop(resource, None)
+                self._close_socket(sock)
+
+        logging.debug(f"[ADWS] Opening persistent channel for \"{resource}\" resource")
+        self._open_channel(resource)
+
+    def _open_channel(self, resource):
+        """Open a fresh TCP+NNS+NMF channel for `resource` and register it in `_channels`."""
+        channels = getattr(self, '_channels', None)
+        if channels is None:
+            channels = {}
+            self._channels = channels
+
+        old = channels.pop(resource, None)
+        if old is not None:
+            self._close_socket(old[0])
+
+        sock = None
+        try:
+            server_address: tuple[str, int] = (self.connect_address, self.port)
+            logging.debug(f"[ADWS] Connecting to {self.host}:{self.port} for {resource}")
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.socket = sock
+            sock.settimeout(self.receive_timeout)
+            sock.connect(server_address)
+            auth_method = "Kerberos" if self.use_kerberos else "NTLM"
+            logging.debug(f"[ADWS] TCP connection established, starting NNS/{auth_method} authentication")
+            nns = self._create_NNS_from_auth(sock)
+            nmf = NMFConnection(
+                nns,
+                fqdn=self.host,
+                port=self.port
+            )
+            nmf.connect(f"Windows/{resource}")
+            logging.debug(f"[ADWS] NMF session established for {resource}")
+            channels[resource] = (sock, nmf)
+            self.socket = sock
+            self.nmf = nmf
+            self.resource = resource
+
+            # Cache TGT from NNS for reuse on reconnections
+            if self.use_kerberos and self._cached_tgt is None and hasattr(nns, '_cached_tgt') and nns._cached_tgt:
+                self._cached_tgt = nns._cached_tgt
+
+            self.bound = True
+            self.closed = False
+        except TRANSPORT_ERRORS:
+            if sock is not None:
+                self._close_socket(sock)
+            if not channels:
+                self.socket = None
+                self.nmf = None
+                self.bound = False
+                self.closed = True
+            else:
+                # Restore active pointer to a remaining live channel if present
+                active_res, (active_sock, active_nmf) = next(iter(channels.items()))
+                self.resource = active_res
+                self.socket = active_sock
+                self.nmf = active_nmf
+            raise
+        except Exception as e:
+            if sock is not None:
+                self._close_socket(sock)
+            if not channels:
+                self.socket = None
+                self.nmf = None
+                self.bound = False
+                self.closed = True
+            else:
+                active_res, (active_sock, active_nmf) = next(iter(channels.items()))
+                self.resource = active_res
+                self.socket = active_sock
+                self.nmf = active_nmf
+            try:
+                err_msg = str(e)
+            except Exception:
+                err_msg = repr(e)
+            raise ADWSError(f"Failed to connect: {err_msg}")
+
     def unbind(self):
         """
-        Close the connection and mark as unbound.
+        Close all ADWS endpoint channels and mark as unbound.
         Compatible with ldap3.Connection.unbind()
         """
         try:
-            if self.socket is not None:
-                try:
-                    self.socket.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                finally:
-                    self.socket.close()
+            sockets = []
+            seen = set()
+            channels = getattr(self, '_channels', None)
+            if isinstance(channels, dict):
+                for sock, _ in list(channels.values()):
+                    if sock is not None and id(sock) not in seen:
+                        seen.add(id(sock))
+                        sockets.append(sock)
+                channels.clear()
+            if self.socket is not None and id(self.socket) not in seen:
+                sockets.append(self.socket)
+            for sock in sockets:
+                self._close_socket(sock)
         finally:
             self.socket = None
             self.nmf = None
@@ -106,8 +229,7 @@ class Connection(object):
     def keep_alive(self):
         if not self.is_connection_alive():
             return False
-        if self.resource != ENUMERATION:
-            self.reconnect(ENUMERATION)
+        self._ensure_channel(ENUMERATION)
         sock = self.nmf._sock
         timeout = sock.gettimeout()
         sock.settimeout(min(timeout, 5) if timeout is not None else 5)
@@ -240,9 +362,7 @@ class Connection(object):
         """
         Perform a search operation on the server.
         """
-        if self.resource != ENUMERATION:
-            logging.debug("Search is only supported for the \"Enumeration\" resource, reconnecting to the server")
-            self.reconnect(ENUMERATION)
+        self._ensure_channel(ENUMERATION)
 
         conf_attributes_excluded_from_check = [v.lower() for v in get_config_parameter('ATTRIBUTES_EXCLUDED_FROM_CHECK')]
 
@@ -367,9 +487,7 @@ class Connection(object):
         - change is (operation, [value1, value2, ...])
         - operation is 0 (MODIFY_ADD), 1 (MODIFY_DELETE), 2 (MODIFY_REPLACE), 3 (MODIFY_INCREMENT)
         """
-        if self.resource != RESOURCE:
-            logging.debug("Modify is only supported for the \"Resource\" resource, reconnecting to the server")
-            self.reconnect(RESOURCE)
+        self._ensure_channel(RESOURCE)
 
         conf_attributes_excluded_from_check = [v.lower() for v in get_config_parameter('ATTRIBUTES_EXCLUDED_FROM_CHECK')]
         
@@ -437,9 +555,7 @@ class Connection(object):
         DIT.
         """
 
-        if self.resource != RESOURCE:
-            logging.debug("ModifyDN is only supported for the \"Resource\" resource, reconnecting to the server")
-            self.reconnect(RESOURCE)
+        self._ensure_channel(RESOURCE)
 
         request = modify_dn_operation(self.host, dn, relative_dn, delete_old_dn, new_superior, controls=controls)
         response = self.send_and_recv(request)
@@ -471,9 +587,7 @@ class Connection(object):
         Attributes is a dictionary in the form 'attr': 'val' or 'attr':
         ['val1', 'val2', ...] for multivalued attributes
         """
-        if self.resource != RESOURCE_FACTORY:
-            logging.debug("Add is only supported for the \"ResourceFactory\" resource, reconnecting to the server")
-            self.reconnect(RESOURCE_FACTORY)
+        self._ensure_channel(RESOURCE_FACTORY)
 
         conf_attributes_excluded_from_check = [v.lower() for v in get_config_parameter('ATTRIBUTES_EXCLUDED_FROM_CHECK')]
         conf_classes_excluded_from_check = [v.lower() for v in get_config_parameter('CLASSES_EXCLUDED_FROM_CHECK')]
@@ -546,9 +660,7 @@ class Connection(object):
         """
         Delete the entry identified by the DN from the DIB.
         """
-        if self.resource != RESOURCE:
-            logging.debug("Delete is only supported for the \"Resource\" resource, reconnecting to the server")
-            self.reconnect(RESOURCE)
+        self._ensure_channel(RESOURCE)
 
         request = delete_operation(self.host, dn, controls=controls)
         response = self.send_and_recv(request)
@@ -592,9 +704,7 @@ class Connection(object):
         Raises:
             ADWSError: On SOAP fault
         """
-        if self.resource != ACCOUNT_MANAGEMENT:
-            logging.debug("SetPassword requires AccountManagement endpoint, reconnecting")
-            self.reconnect(ACCOUNT_MANAGEMENT)
+        self._ensure_channel(ACCOUNT_MANAGEMENT)
 
         if not partition_dn:
             partition_dn = self._derive_partition_dn(account_dn)
@@ -634,9 +744,7 @@ class Connection(object):
         Raises:
             ADWSError: On SOAP fault (if raise_exceptions=True)
         """
-        if self.resource != ACCOUNT_MANAGEMENT:
-            logging.debug("ChangePassword requires AccountManagement endpoint, reconnecting")
-            self.reconnect(ACCOUNT_MANAGEMENT)
+        self._ensure_channel(ACCOUNT_MANAGEMENT)
 
         if not partition_dn:
             partition_dn = self._derive_partition_dn(account_dn)
@@ -664,43 +772,8 @@ class Connection(object):
             resource (str): endpoint to connect to <'Resource', 'ResourceFactory',
                 'Enumeration', AccountManagement',  'TopologyManagement'>
         """
-        try:
-            server_address: tuple[str, int] = (self.connect_address, self.port)
-            resource = resource if resource is not None else self.resource
-            logging.debug(f"[ADWS] Connecting to {self.host}:{self.port} for {resource}")
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.socket = sock
-            sock.settimeout(self.receive_timeout)
-            sock.connect(server_address)
-            auth_method = "Kerberos" if self.use_kerberos else "NTLM"
-            logging.debug(f"[ADWS] TCP connection established, starting NNS/{auth_method} authentication")
-            nns = self._create_NNS_from_auth(sock)
-            self.nmf = NMFConnection(
-                nns,
-                fqdn=self.host,
-                port=self.port
-            )
-            self.nmf.connect(f"Windows/{resource}")
-            logging.debug(f"[ADWS] NMF session established for {resource}")
-            self.resource = resource
-
-            # Cache TGT from NNS for reuse on reconnections
-            if self.use_kerberos and self._cached_tgt is None and hasattr(nns, '_cached_tgt') and nns._cached_tgt:
-                self._cached_tgt = nns._cached_tgt
-
-            # Set connection state
-            self.bound = True
-            self.closed = False
-        except TRANSPORT_ERRORS:
-            self.unbind()
-            raise
-        except Exception as e:
-            self.unbind()
-            try:
-                err_msg = str(e)
-            except Exception:
-                err_msg = repr(e)
-            raise ADWSError(f"Failed to connect: {err_msg}")
+        resource = resource if resource is not None else self.resource
+        self._open_channel(resource)
 
         if get_info:
             logging.debug(f"[ADWS] Fetching server info (DSA + schema)")

@@ -1,5 +1,4 @@
 import datetime
-from dateutil.relativedelta import relativedelta
 
 from ldap3.protocol.formatters.formatters import format_sid
 from impacket.ldap.ldaptypes import SR_SECURITY_DESCRIPTOR
@@ -18,6 +17,36 @@ from powerview.utils.constants import (
 	switcher_dsa_delegated_msa_state
 )
 from powerview.utils.helpers import filetime_to_str
+
+_DAYS_IN_MONTH = (0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+
+def _days_in_month(year: int, month: int) -> int:
+	if month == 2 and (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)):
+		return 29
+	return _DAYS_IN_MONTH[month]
+
+def _ymd_diff(start: datetime.datetime, end: datetime.datetime) -> tuple[int, int, int]:
+	"""Compute exact calendar (years, months, days) between start and end (end >= start)."""
+	months_total = (end.year - start.year) * 12 + (end.month - start.month)
+	anchor_day = min(start.day, _days_in_month(end.year, end.month))
+	time_borrow = 1 if (end.hour, end.minute, end.second, end.microsecond) < (start.hour, start.minute, start.second, start.microsecond) else 0
+	if end.day > anchor_day or (end.day == anchor_day and not time_borrow):
+		months_diff = months_total
+		days = end.day - anchor_day - time_borrow
+	else:
+		months_diff = months_total - 1
+		prev_month = end.month - 1
+		prev_year = end.year
+		if prev_month == 0:
+			prev_month = 12
+			prev_year -= 1
+		prev_dim = _days_in_month(prev_year, prev_month)
+		prev_anchor_day = min(start.day, prev_dim)
+		days = (prev_dim - prev_anchor_day) + end.day - time_borrow
+	if months_diff < 0:
+		return 0, 0, 0
+	years, months = divmod(months_diff, 12)
+	return years, months, days
 
 _REVERSE_UAC = {value: key for key, value in UAC_DICT.items()}
 
@@ -211,29 +240,29 @@ class LDAP:
 			dt = datetime.datetime(1601, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(seconds=seconds, microseconds=microseconds)
 		except OverflowError:
 			return "Never"
-		return f"{dt.strftime('%d/%m/%Y %H:%M:%S')} ({LDAP.human_readable_time_diff(dt)})"
+		return f"{dt.day:02d}/{dt.month:02d}/{dt.year:04d} {dt.hour:02d}:{dt.minute:02d}:{dt.second:02d} ({LDAP.human_readable_time_diff(dt)})"
 
 	@staticmethod
 	def human_readable_time_diff(target_date):
 		now = datetime.datetime.now(target_date.tzinfo)
 		if target_date > now:
-			diff = relativedelta(target_date, now)
-			if diff.years > 0:
-				return f"in {diff.years} year{'s' if diff.years > 1 else ''}, {diff.months} month{'s' if diff.months > 1 else ''}"
-			if diff.months > 0:
-				return f"in {diff.months} month{'s' if diff.months > 1 else ''}, {diff.days} day{'s' if diff.days > 1 else ''}"
-			if diff.days > 0:
-				return f"in {diff.days} day{'s' if diff.days > 1 else ''}"
+			years, months, days = _ymd_diff(now, target_date)
+			if years > 0:
+				return f"in {years} year{'s' if years > 1 else ''}, {months} month{'s' if months > 1 else ''}"
+			if months > 0:
+				return f"in {months} month{'s' if months > 1 else ''}, {days} day{'s' if days > 1 else ''}"
+			if days > 0:
+				return f"in {days} day{'s' if days > 1 else ''}"
 			return "today"
 
-		diff = relativedelta(now, target_date)
+		years, months, days = _ymd_diff(target_date, now)
 
-		if diff.years > 0:
-			return f"{diff.years} year{'s' if diff.years > 1 else ''}, {diff.months} month{'s' if diff.months > 1 else ''} ago"
-		elif diff.months > 0:
-			return f"{diff.months} month{'s' if diff.months > 1 else ''}, {diff.days} day{'s' if diff.days > 1 else ''} ago"
-		elif diff.days > 0:
-			return f"{diff.days} day{'s' if diff.days > 1 else ''} ago"
+		if years > 0:
+			return f"{years} year{'s' if years > 1 else ''}, {months} month{'s' if months > 1 else ''} ago"
+		elif months > 0:
+			return f"{months} month{'s' if months > 1 else ''}, {days} day{'s' if days > 1 else ''} ago"
+		elif days > 0:
+			return f"{days} day{'s' if days > 1 else ''} ago"
 		else:
 			return "today"
 
@@ -244,16 +273,34 @@ class LDAP:
 		else:
 			if isinstance(ldap_time, bytes):
 				ldap_time = ldap_time.decode()
-			for fmt in ("%Y%m%d%H%M%S.%fZ", "%Y%m%d%H%M%SZ"):
-				try:
-					dt = datetime.datetime.strptime(ldap_time, fmt).replace(tzinfo=datetime.timezone.utc)
-					break
-				except ValueError:
-					continue
-			else:
+			if not isinstance(ldap_time, str):
+				return ldap_time
+			n = len(ldap_time)
+			try:
+				if n >= 15 and ldap_time[-1] == 'Z' and ldap_time[:14].isdigit():
+					if n == 15:
+						us = 0
+					elif ldap_time[14] == '.' and n > 16 and ldap_time[15:-1].isdigit():
+						frac = ldap_time[15:-1]
+						us = int(frac[:6].ljust(6, '0'))
+					else:
+						return ldap_time
+					dt = datetime.datetime(
+						int(ldap_time[0:4]),
+						int(ldap_time[4:6]),
+						int(ldap_time[6:8]),
+						int(ldap_time[8:10]),
+						int(ldap_time[10:12]),
+						int(ldap_time[12:14]),
+						us,
+						tzinfo=datetime.timezone.utc,
+					)
+				else:
+					return ldap_time
+			except ValueError:
 				return ldap_time
 
-		return f"{dt.strftime('%d/%m/%Y %H:%M:%S')} ({LDAP.human_readable_time_diff(dt)})"
+		return f"{dt.day:02d}/{dt.month:02d}/{dt.year:04d} {dt.hour:02d}:{dt.minute:02d}:{dt.second:02d} ({LDAP.human_readable_time_diff(dt)})"
 
 	@staticmethod
 	def bin_to_guid(guid):

@@ -69,6 +69,23 @@ class CustomStandardExtendedOperations(StandardExtendedOperations):
 			formatted += f" - {vuln_dict['details']}"
 		return formatted
 
+	def _compute_vulnerabilities(self, entries):
+		"""Detect and format vulnerabilities per entry index without mutating entries."""
+		vulns_by_index = {}
+		for idx, entry in enumerate(entries):
+			attrs = entry.get('attributes')
+			if attrs is not None:
+				vulnerabilities = self.vulnerability_detector.detect_vulnerabilities(attrs)
+				if vulnerabilities:
+					vulns_by_index[idx] = tuple(self._format_vulnerability(v) for v in vulnerabilities)
+		return vulns_by_index
+
+	@staticmethod
+	def _apply_vulnerabilities(entries, vulns_by_index):
+		for idx, formatted in vulns_by_index.items():
+			if idx < len(entries) and 'attributes' in entries[idx]:
+				entries[idx]['attributes']['vulnerabilities'] = list(formatted)
+
 	@session_locked
 	def paged_search(self,
 					 search_base,
@@ -81,7 +98,7 @@ class CustomStandardExtendedOperations(StandardExtendedOperations):
 					 types_only=False,
 					 get_operational_attributes=False,
 					 controls=None,
-					 paged_size=100,
+					 paged_size=1000,
 					 paged_criticality=False,
 					 generator=True,
 					 no_cache=False,
@@ -110,10 +127,14 @@ class CustomStandardExtendedOperations(StandardExtendedOperations):
 		host = getattr(self.server, 'host', '') or ''
 		try:
 			if not skip_cache_read:
-				cached = self.cache.lookup(search_base, search_filter, search_scope, attributes, host=host, raw=raw, cache_context=cache_context, generation=generation)
+				if isinstance(self.cache, QueryCache):
+					cached = self.cache.lookup_with_meta(search_base, search_filter, search_scope, attributes, host=host, raw=raw, cache_context=cache_context, generation=generation)
+				else:
+					raw_hit = self.cache.lookup(search_base, search_filter, search_scope, attributes, host=host, raw=raw, cache_context=cache_context, generation=generation)
+					cached = (*raw_hit, None) if raw_hit is not None else None
 				if cached is not None:
 					logging.debug("[CustomStandardExtendedOperations] Returning cached results for query")
-					age, cached_results = cached
+					age, cached_results, meta = cached
 					read_at = datetime.now(timezone.utc) - timedelta(seconds=age)
 					record_query_read(read_at, cached=True)
 					read_at = read_at.isoformat()
@@ -123,11 +144,13 @@ class CustomStandardExtendedOperations(StandardExtendedOperations):
 							entry['read_at'] = read_at
 					
 					if not no_vuln_check:
-						for entry in cached_results:
-							if 'attributes' in entry:
-								vulnerabilities = self.vulnerability_detector.detect_vulnerabilities(entry['attributes'])
-								if vulnerabilities:
-									entry['attributes']['vulnerabilities'] = [self._format_vulnerability(v) for v in vulnerabilities]
+						if isinstance(meta, dict) and 'vulns' in meta:
+							self._apply_vulnerabilities(cached_results, meta['vulns'])
+						else:
+							vulns_by_index = self._compute_vulnerabilities(cached_results)
+							self._apply_vulnerabilities(cached_results, vulns_by_index)
+							if not self.no_cache and isinstance(self.cache, QueryCache):
+								self.cache.set_meta(search_base, search_filter, search_scope, attributes, host=host, meta={'vulns': vulns_by_index}, raw=raw, cache_context=cache_context, generation=generation)
 					
 					return cached_results
 			
@@ -195,15 +218,16 @@ class CustomStandardExtendedOperations(StandardExtendedOperations):
 
 				filtered_results.append(entry)
 
-			if not self.no_cache:
-				self.cache.put(search_base, search_filter, search_scope, attributes, host=host, results=filtered_results, raw=raw, cache_context=cache_context, generation=generation)
-
+			vulns_by_index = None
 			if not no_vuln_check:
-				for entry in filtered_results:
-					if 'attributes' in entry:
-						vulnerabilities = self.vulnerability_detector.detect_vulnerabilities(entry['attributes'])
-						if vulnerabilities:
-							entry['attributes']['vulnerabilities'] = [self._format_vulnerability(v) for v in vulnerabilities]
+				vulns_by_index = self._compute_vulnerabilities(filtered_results)
+
+			if not self.no_cache:
+				meta = {'vulns': vulns_by_index} if vulns_by_index is not None else None
+				self.cache.put(search_base, search_filter, search_scope, attributes, host=host, results=filtered_results, raw=raw, cache_context=cache_context, generation=generation, meta=meta)
+
+			if vulns_by_index:
+				self._apply_vulnerabilities(filtered_results, vulns_by_index)
 			record_query_read(read_at)
 			return filtered_results
 		finally:

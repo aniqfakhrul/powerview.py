@@ -26,6 +26,9 @@ class SessionLock(RLock):
 
 def session_lock(owner):
     owner = vars(owner).get('conn', vars(owner).get('_connection', owner))
+    lock = vars(owner).get('_session_lock')
+    if lock is not None:
+        return lock
     with _creation_lock:
         lock = vars(owner).get('_session_lock')
         if lock is None:
