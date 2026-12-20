@@ -392,8 +392,13 @@ class APIServer:
 		return jsonify({'status': 'OK' if success else 'KO'}), 200 if success else 400
 
 	def handle_ldap_close(self):
-		success = self.powerview.conn.close()
-		return jsonify({'status': 'OK' if success else 'KO'}), 200 if success else 400
+		try:
+			result = self.powerview.conn.close()
+			success = True if result is None else bool(result)
+			return jsonify({'status': 'OK' if success else 'KO'}), 200 if success else 400
+		except Exception as e:
+			logging.error(f"Error closing LDAP connection: {str(e)}")
+			return jsonify({'status': 'KO', 'error': str(e)}), 500
 
 	def render_history(self):
 		try:
@@ -1289,7 +1294,7 @@ class APIServer:
 						'domain': self.powerview.domain,
 						'username': self.powerview.conn.get_username(),
 						'is_admin': self.powerview.is_admin,
-						'status': 'OK' if self.powerview.is_connection_alive() else 'KO',
+						'status': 'OK' if self.powerview.conn.is_connection_alive() else 'KO',
 						'protocol': self.powerview.conn.get_proto(),
 						'ldap_address': self.powerview.conn.get_ldap_address(),
 						'nameserver': self.powerview.conn.get_nameserver(),

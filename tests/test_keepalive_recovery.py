@@ -67,7 +67,7 @@ class KeepaliveRecoveryTests(unittest.TestCase):
         conn = self.make_connection()
         original = conn.ldap_session
         conn.add_domain_connection('example.test')
-        original.send.side_effect = ConnectionResetError('transport lost')
+        original.search.side_effect = ConnectionResetError('transport lost')
         conn._connection_pool._perform_keepalive()
         self.assertFalse(getattr(conn, '_closing', False))
         self.assertIs(conn._ldap_session, original)
@@ -82,8 +82,14 @@ class KeepaliveRecoveryTests(unittest.TestCase):
         self.assertIs(conn.ldap_session, replacement)
         self.assertFalse(session_lock(conn).interrupted)
         self.assertIs(conn._connection_pool._pool['example.test'].connection, conn)
+        replacement.search.assert_not_called()
         conn._connection_pool._perform_keepalive()
-        replacement.send.assert_called_once()
+        replacement.search.assert_called_once_with(
+            search_base='',
+            search_filter='(objectClass=*)',
+            search_scope=ldap3.BASE,
+            attributes=['currentTime'],
+        )
 
     def test_dead_child_is_still_closed(self):
         conn = self.make_connection()

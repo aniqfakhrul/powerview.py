@@ -173,7 +173,8 @@ class ConnectionPoolEntry:
 			self.use_count += 1
 
 	def mark_failed(self):
-		self.is_healthy = False
+		with self._lock:
+			self.is_healthy = False
 		if not self.owns_connection:
 			session_lock(self.connection).interrupted = True
 	
@@ -229,11 +230,13 @@ class ConnectionPool:
 
 		self._pool = OrderedDict()
 		self._pool_lock = threading.RLock()
+		self._inflight = {}
 
 		self._connection_attempts = {}
 		self._attempts_lock = threading.Lock()
 		self._max_connection_attempts = 3
 		self._attempt_reset_time = 300
+		self._max_attempt_entries = 1024
 		
 		self._cleanup_thread = None
 		self._keepalive_thread = None
@@ -321,25 +324,33 @@ class ConnectionPool:
 		"""Remove only truly dead connections from the pool"""
 		self.health_check()
 	
+	def _prune_connection_attempts_locked(self, current_time):
+		"""Prune expired and excess connection attempt entries (caller holds _attempts_lock)."""
+		expired = [
+			d for d, (_, last_attempt_time) in self._connection_attempts.items()
+			if (current_time - last_attempt_time) > self._attempt_reset_time
+		]
+		for d in expired:
+			del self._connection_attempts[d]
+			logging.debug(f"[ConnectionPool] {self._pool_type} reset connection attempts for domain: {d}")
+		max_entries = getattr(self, '_max_attempt_entries', 1024)
+		overflow = len(self._connection_attempts) - max_entries
+		if overflow > 0:
+			oldest = sorted(self._connection_attempts.items(), key=lambda kv: kv[1][1])
+			for d, _ in oldest[:overflow]:
+				del self._connection_attempts[d]
+
 	def _reset_connection_attempts(self):
 		"""Reset connection attempt counters for domains after timeout"""
 		current_time = time.time()
-		domains_to_reset = []
-
 		with self._attempts_lock:
-			for domain, (attempts, last_attempt_time) in list(self._connection_attempts.items()):
-				if (current_time - last_attempt_time) > self._attempt_reset_time:
-					domains_to_reset.append(domain)
-
-			for domain in domains_to_reset:
-				if domain in self._connection_attempts:
-					del self._connection_attempts[domain]
-					logging.debug(f"[ConnectionPool] {self._pool_type} reset connection attempts for domain: {domain}")
+			self._prune_connection_attempts_locked(current_time)
 
 	def _can_attempt_connection(self, domain):
 		"""Check if we can attempt a connection to the domain (rate limiting)"""
 		current_time = time.time()
 		with self._attempts_lock:
+			self._prune_connection_attempts_locked(current_time)
 			if domain in self._connection_attempts:
 				attempts, last_attempt_time = self._connection_attempts[domain]
 				if attempts >= self._max_connection_attempts and (current_time - last_attempt_time) < 60:
@@ -356,59 +367,102 @@ class ConnectionPool:
 			else:
 				attempts, _ = self._connection_attempts.get(domain, (0, 0))
 				self._connection_attempts[domain] = (attempts + 1, current_time)
+				self._prune_connection_attempts_locked(current_time)
 	
-	def get_connection(self, domain, connection_factory):
+	def get_connection(self, domain, connection_factory, *, verify_alive=True):
 		domain = domain.lower()
-		if not self._can_attempt_connection(domain):
-			raise ConnectionError(f"Too many recent failed connection attempts to domain {domain}")
-		with self._pool_lock:
-			entry = self._pool.get(domain)
-			if entry and entry.is_healthy:
-				entry.mark_used()
-				self._pool.move_to_end(domain)
-				logging.debug(f"[ConnectionPool] {self._pool_type} Reusing connection for domain: {domain}")
-				return entry.connection
-		try:
-			new_connection = connection_factory()
-			if not new_connection.is_connection_alive():
-				raise ConnectionError(f"Created connection for {domain} is not alive")
-		except Exception as error:
-			self._record_connection_attempt(domain, success=False)
-			logging.warning(f"Failed to create connection for domain {domain}: {error}")
-			raise
+		while True:
+			with self._pool_lock:
+				entry = self._pool.get(domain)
+				if entry and entry.is_healthy:
+					entry.mark_used()
+					self._pool.move_to_end(domain)
+					logging.debug(f"[ConnectionPool] {self._pool_type} Reusing connection for domain: {domain}")
+					return entry.connection
 
-		discarded = []
-		with self._pool_lock:
-			existing = self._pool.get(domain)
-			if existing and existing.is_healthy:
-				existing.mark_used()
-				self._pool.move_to_end(domain)
-				selected = existing.connection
-				logging.debug(f"[ConnectionPool] {self._pool_type} Reusing connection for domain: {domain}")
-				discarded.append(ConnectionPoolEntry(new_connection, domain))
-			else:
-				if existing:
-					discarded.append(self._pool.pop(domain))
-				if len(self._pool) >= self.max_connections:
-					discarded.append(self._pool.popitem(last=False)[1])
-					logging.debug(f"[ConnectionPool] {self._pool_type} Evicting connection for domain: {discarded[-1].domain}")
-				entry = ConnectionPoolEntry(new_connection, domain)
-				entry.mark_used()
-				self._pool[domain] = entry
-				selected = new_connection
-				logging.debug(f"[ConnectionPool] {self._pool_type} Added connection for domain: {domain}")
-		for entry in discarded:
-			entry.close()
-		self._record_connection_attempt(domain, success=True)
-		return selected
+				inflight = self._inflight.get(domain)
+				if inflight is None:
+					if not self._can_attempt_connection(domain):
+						raise ConnectionError(f"Too many recent failed connection attempts to domain {domain}")
+					inflight = {'event': threading.Event(), 'connection': None, 'error': None}
+					self._inflight[domain] = inflight
+					leader = True
+				else:
+					leader = False
+
+			if not leader:
+				inflight['event'].wait()
+				if inflight['error'] is not None:
+					raise inflight['error']
+				if inflight['connection'] is not None:
+					with self._pool_lock:
+						entry = self._pool.get(domain)
+						if entry and entry.is_healthy:
+							entry.mark_used()
+							self._pool.move_to_end(domain)
+							return entry.connection
+					return inflight['connection']
+				continue
+
+			new_connection = None
+			discarded = []
+			try:
+				new_connection = connection_factory()
+				if verify_alive and not new_connection.is_connection_alive():
+					raise ConnectionError(f"Created connection for {domain} is not alive")
+			except BaseException as error:
+				if new_connection is not None:
+					try:
+						if hasattr(new_connection, 'close'):
+							new_connection.close()
+					except Exception:
+						pass
+				if isinstance(error, Exception):
+					self._record_connection_attempt(domain, success=False)
+					logging.warning(f"Failed to create connection for domain {domain}: {error}")
+				with self._pool_lock:
+					inflight['error'] = error
+					if self._inflight.get(domain) is inflight:
+						del self._inflight[domain]
+				inflight['event'].set()
+				raise
+
+			with self._pool_lock:
+				existing = self._pool.get(domain)
+				if existing and existing.is_healthy:
+					existing.mark_used()
+					self._pool.move_to_end(domain)
+					selected = existing.connection
+					logging.debug(f"[ConnectionPool] {self._pool_type} Reusing connection for domain: {domain}")
+					if new_connection is not selected:
+						discarded.append(ConnectionPoolEntry(new_connection, domain))
+				else:
+					if existing:
+						discarded.append(self._pool.pop(domain))
+					if len(self._pool) >= self.max_connections:
+						discarded.append(self._pool.popitem(last=False)[1])
+						logging.debug(f"[ConnectionPool] {self._pool_type} Evicting connection for domain: {discarded[-1].domain}")
+					entry = ConnectionPoolEntry(new_connection, domain)
+					entry.mark_used()
+					self._pool[domain] = entry
+					selected = new_connection
+					logging.debug(f"[ConnectionPool] {self._pool_type} Added connection for domain: {domain}")
+				inflight['connection'] = selected
+				if self._inflight.get(domain) is inflight:
+					del self._inflight[domain]
+			inflight['event'].set()
+			for entry in discarded:
+				entry.close()
+			self._record_connection_attempt(domain, success=True)
+			return selected
 
 	def entries(self) -> list[ConnectionPoolEntry]:
 		with self._pool_lock:
 			return list(self._pool.values())
 
-	def add_connection(self, connection, domain, *, owns_connection=True):
+	def add_connection(self, connection, domain, *, owns_connection=True, verify_alive=True):
 		domain = domain.lower()
-		if not connection.is_connection_alive():
+		if verify_alive and not connection.is_connection_alive():
 			raise ConnectionError(f"Cannot add dead connection for domain {domain}")
 		discarded = []
 		with self._pool_lock:
@@ -488,10 +542,10 @@ class ConnectionPool:
 	
 	def shutdown(self):
 		"""Shutdown the connection pool and cleanup all resources"""
-		if self._shutdown_in_progress:
-			return  # Prevent recursive shutdown
-		
-		self._shutdown_in_progress = True
+		with self._pool_lock:
+			if self._shutdown_in_progress:
+				return  # Prevent recursive shutdown
+			self._shutdown_in_progress = True
 		logging.debug(f"[ConnectionPool] {self._pool_type} shutting down connection pool...")
 		
 		try:
@@ -779,13 +833,18 @@ class CONNECTION:
 
 	@ldap_session.setter
 	def ldap_session(self, value):
+		lock = session_lock(self)
+		target = lock.owner or self
 		if value is not None:
-			previous = getattr(self, '_ldap_session', None)
+			previous = getattr(target, '_ldap_session', None)
 			if previous is not None and '_powerview_query_cache' in vars(previous):
 				value._powerview_query_cache = previous._powerview_query_cache
-			share_session_lock(self, value)
-			apply_obfuscation(value, self.obfuscation)
-		self._ldap_session = value
+			share_session_lock(target, value)
+			target = session_lock(self).owner or target
+			apply_obfuscation(value, target.obfuscation)
+		target._ldap_session = value
+		if target is not self:
+			self._ldap_session = value
 
 	def _new_ldap3_connection(self, *args, auto_bind: str = ldap3.AUTO_BIND_NONE, **kwargs) -> ldap3.Connection:
 		connection = ldap3.Connection(*args, **kwargs)
@@ -807,7 +866,9 @@ class CONNECTION:
 			session = getattr(connection, '_ldap_session', None)
 			if session is not None:
 				apply_obfuscation(session, settings)
-			pending.extend(entry.connection for entry in connection._connection_pool.entries())
+			pool = getattr(connection, '_connection_pool', None)
+			if pool is not None:
+				pending.extend(entry.connection for entry in pool.entries())
 
 	@staticmethod
 	def _get_formatter():
@@ -909,17 +970,21 @@ class CONNECTION:
 	def __init__(self, args, _is_child=False, _pfx_creds=None):
 		session_lock(self)
 		self.args = args
-		self._connection_pool = ConnectionPool(
-			max_connections=getattr(args, 'max_connections', 10),
-			cleanup_interval=getattr(args, 'pool_cleanup_interval', 0),
-			keepalive_interval=0 if _is_child or getattr(args, 'query', None) else getattr(args, 'keepalive_interval', 0)
-		)
-		# Child connections (cross-domain) don't need SMB pool maintenance threads
-		self._smb_pool = SMBConnectionPool(
-			max_connections=20,
-			cleanup_interval=0 if _is_child or getattr(args, 'query', None) else getattr(args, 'pool_cleanup_interval', 0),
-			keepalive_interval=0 if _is_child or getattr(args, 'query', None) else getattr(args, 'keepalive_interval', 0)
-		)
+		self._is_child = _is_child
+		if _is_child:
+			self._connection_pool = None
+			self._smb_pool = None
+		else:
+			self._connection_pool = ConnectionPool(
+				max_connections=getattr(args, 'max_connections', 10),
+				cleanup_interval=getattr(args, 'pool_cleanup_interval', 0),
+				keepalive_interval=0 if getattr(args, 'query', None) else getattr(args, 'keepalive_interval', 0)
+			)
+			self._smb_pool = SMBConnectionPool(
+				max_connections=20,
+				cleanup_interval=0 if getattr(args, 'query', None) else getattr(args, 'pool_cleanup_interval', 0),
+				keepalive_interval=0 if getattr(args, 'query', None) else getattr(args, 'keepalive_interval', 0)
+			)
 
 		self.username = args.username
 		self.password = args.password
@@ -1043,13 +1108,64 @@ class CONNECTION:
 		self.sign_and_seal_active = False
 		self.channel_binding_active = False
 
+	def _is_fresh_session_ready(self):
+		session = getattr(self, '_ldap_session', None)
+		if session is None or getattr(session, 'closed', False) is True:
+			return False
+		bound = getattr(session, 'bound', None)
+		if bound is False:
+			return False
+		if bound is None:
+			return bool(self.is_connection_alive())
+		if hasattr(session, 'is_connection_alive'):
+			return bool(session.is_connection_alive())
+		return True
+
 	@session_locked
 	def switch_identity(self, domain, username, password='', lmhash='', nthash=''):
-		if not isinstance(self.ldap_session, ldap3.Connection):
-			raise ConnectionSetupError("Login-As is only supported on LDAP sessions")
 		old_session = self.ldap_session
-		tls = self._ldaps_tls() if old_session.server.ssl else None
-		self.ldap_server, self.ldap_session = self.init_ldap_connection(old_session.server.host, tls, domain, username, password, lmhash, nthash, auth_method=ldap3.NTLM)
+		if isinstance(old_session, ADWSConnection) or getattr(self, 'use_adws', False):
+			target = getattr(getattr(old_session, 'server', None), 'host', None) or getattr(self, 'ldap_address', None) or getattr(self, 'dc_ip', None)
+			self.ldap_server, self.ldap_session = self.init_adws_connection(
+				target,
+				domain=domain,
+				username=username,
+				password=password,
+				lmhash=lmhash,
+				nthash=nthash,
+				use_kerberos=False,
+			)
+		elif isinstance(old_session, ldap3.Connection):
+			tls = self._ldaps_tls() if old_session.server.ssl else None
+			try:
+				self.ldap_server, self.ldap_session = self.init_ldap_connection(
+					old_session.server.host,
+					tls,
+					domain,
+					username,
+					password,
+					lmhash,
+					nthash,
+					auth_method=ldap3.NTLM,
+				)
+			except ldap3.core.exceptions.LDAPSocketOpenError as e:
+				if old_session.server.ssl and not self._is_tcp_connect_failure(e):
+					logging.warning(f"[Login-As] TLS handshake failed ({e}); retrying with legacy TLSv1")
+					self.ldap_server, self.ldap_session = self.init_ldap_connection(
+						old_session.server.host,
+						self._ldaps_tls(legacy=True),
+						domain,
+						username,
+						password,
+						lmhash,
+						nthash,
+						auth_method=ldap3.NTLM,
+					)
+				else:
+					raise
+		else:
+			raise ConnectionSetupError("Login-As is only supported on LDAP and ADWS sessions")
+
 		try:
 			old_session.unbind()
 		except Exception:
@@ -1068,12 +1184,21 @@ class CONNECTION:
 					pool._pool.clear()
 				for entry in entries:
 					entry.close()
+		if getattr(self, '_primary_domain_registered', False) and getattr(self, '_connection_pool', None) is not None:
+			try:
+				primary_domain = self.get_domain() or domain
+			except Exception:
+				primary_domain = domain
+			if primary_domain:
+				self.add_domain_connection(primary_domain, verify_alive=False)
 
-	def add_domain_connection(self, domain):
-		self._connection_pool.add_connection(self, domain, owns_connection=False)
+	def add_domain_connection(self, domain, *, verify_alive=True):
+		if getattr(self, '_connection_pool', None) is None:
+			return
+		self._connection_pool.add_connection(self, domain, owns_connection=False, verify_alive=verify_alive)
 		self._primary_domain_registered = True
 
-	def get_domain_connection(self, domain):
+	def get_domain_connection(self, domain, *, timeout=None, max_retries=2):
 		if not domain:
 			return self
 			
@@ -1082,17 +1207,29 @@ class CONNECTION:
 		if domain == self.get_domain().lower():
 			if self.is_connection_alive():
 				try:
-					self.add_domain_connection(domain)
+					self.add_domain_connection(domain, verify_alive=False)
 					logging.debug(f"Added primary domain {domain} to pool")
 				except Exception as e:
 					logging.debug(f"Failed to add primary domain to pool: {str(e)}")
 				return self
 			else:
-				logging.debug("Primary domain connection is dead, creating new one")
-		
+				logging.debug("Primary domain connection is dead, resetting primary connection")
+				if self.reset_connection(fresh=True):
+					return self
+				raise ConnectionError(f"Failed to reconnect primary domain {domain}")
+
+		attempts = max(1, int(max_retries))
+		dns_timeout = min(3, timeout) if timeout is not None else 3
+
 		def connection_factory():
 			pfx_creds = (self.key, self.cert) if getattr(self, 'do_certificate', False) and hasattr(self, 'key') and hasattr(self, 'cert') else None
-			new_conn = CONNECTION(self.args, _is_child=True, _pfx_creds=pfx_creds)
+			child_args = self.args
+			if timeout is not None and child_args is not None:
+				import copy
+				child_args = copy.copy(child_args)
+				cur_timeout = getattr(child_args, 'ldap_timeout', 30)
+				child_args.ldap_timeout = min(cur_timeout, timeout) if cur_timeout else timeout
+			new_conn = CONNECTION(child_args, _is_child=True, _pfx_creds=pfx_creds)
 			try:
 				new_conn.auth_domain = self._bind_domain()
 				new_conn.username = self.username
@@ -1129,7 +1266,7 @@ class CONNECTION:
 						kdc_ip = host2ip(
 							updated_addr,
 							nameserver=new_conn.nameserver,
-							dns_timeout=3,
+							dns_timeout=dns_timeout,
 							use_system_ns=new_conn.use_system_ns,
 							no_prompt=True
 						)
@@ -1140,18 +1277,20 @@ class CONNECTION:
 				elif is_ipaddress(updated_addr):
 					new_conn.dc_ip = updated_addr
 
-				for attempt in range(3):
+				ready = False
+				for attempt in range(attempts):
 					try:
 						new_conn.ldap_server, new_conn.ldap_session = new_conn.init_ldap_session()
-						if new_conn.is_connection_alive():
+						if new_conn._is_fresh_session_ready():
+							ready = True
 							break
 					except Exception as e:
-						if attempt == 2:
+						if attempt == attempts - 1:
 							raise
 						logging.debug(f"Connection attempt {attempt+1} to {domain} failed: {str(e)}")
-						time.sleep(1)
+						time.sleep(0.5)
 
-				if not new_conn.is_connection_alive():
+				if not ready:
 					raise ConnectionError(f"Failed to establish working connection to domain {domain}")
 
 				return new_conn
@@ -1163,8 +1302,14 @@ class CONNECTION:
 				raise
 		
 		# Use the connection pool instead of manual management
+		if getattr(self, '_connection_pool', None) is None:
+			self._connection_pool = ConnectionPool(
+				max_connections=getattr(self.args, 'max_connections', 10),
+				cleanup_interval=0,
+				keepalive_interval=0,
+			)
 		try:
-			connection = self._connection_pool.get_connection(domain, connection_factory)
+			connection = self._connection_pool.get_connection(domain, connection_factory, verify_alive=False)
 			logging.debug(f"Retrieved connection for domain {domain} from pool")
 			return connection
 		except Exception as e:
@@ -1234,9 +1379,19 @@ class CONNECTION:
 		}
 		
 		try:
-			ldap_stats = self._connection_pool.get_pool_stats()
-			ldap_stats['protocol'] = 'LDAP'
-			stats['pools']['ldap'] = ldap_stats
+			if getattr(self, '_connection_pool', None) is not None:
+				ldap_stats = self._connection_pool.get_pool_stats()
+				ldap_stats['protocol'] = 'LDAP'
+				stats['pools']['ldap'] = ldap_stats
+			else:
+				stats['pools']['ldap'] = {
+					'protocol': 'LDAP',
+					'status': 'not_initialized',
+					'total_connections': 0,
+					'max_connections': 0,
+					'failed_attempts': 0,
+					'domains': {}
+				}
 		except Exception as e:
 			logging.debug(f"Error getting LDAP pool stats: {str(e)}")
 			stats['pools']['ldap'] = {
@@ -1249,7 +1404,7 @@ class CONNECTION:
 			}
 		
 		try:
-			if hasattr(self, '_smb_pool'):
+			if getattr(self, '_smb_pool', None) is not None:
 				smb_stats = self._smb_pool.get_pool_stats()
 				stats['pools']['smb'] = smb_stats
 			else:
@@ -1529,7 +1684,8 @@ class CONNECTION:
 						and getattr(self.ldap_session, 'authentication', None) != ldap3.NTLM
 						and getattr(self.ldap_session, 'sasl_mechanism', None) != ldap3.KERBEROS):
 					# NTLM and Kerberos sessions need a fresh transport; ldap3's rebind would redo the bind natively.
-					self.ldap_session.rebind()
+					rebound = self.ldap_session.rebind()
+					session_ready = (rebound is not False) and self._is_fresh_session_ready()
 				else:
 					logging.debug("Creating fresh LDAP connection")
 					try:
@@ -1543,10 +1699,11 @@ class CONNECTION:
 					except Exception:
 						pass
 					self.ldap_server, self.ldap_session = self.init_ldap_session()
+					session_ready = self._is_fresh_session_ready()
 
-				if self.is_connection_alive():
+				if session_ready:
 					if getattr(self, '_primary_domain_registered', False):
-						self.add_domain_connection(self.get_domain())
+						self.add_domain_connection(self.get_domain(), verify_alive=False)
 					session_lock(self).interrupted = False
 					logging.info("LDAP reconnection successful")
 					success = True
@@ -1610,8 +1767,9 @@ class CONNECTION:
 		else:
 			logging.debug('LDAP shutdown stopped waiting for an active operation')
 
-		self._connection_pool.shutdown()
-		if hasattr(self, '_smb_pool'):
+		if getattr(self, '_connection_pool', None) is not None:
+			self._connection_pool.shutdown()
+		if getattr(self, '_smb_pool', None) is not None:
 			self._smb_pool.shutdown()
 		for path in getattr(self, '_temp_cert_files', []):
 			try:
@@ -2656,6 +2814,13 @@ class CONNECTION:
 			eff_domain, use_kerberos, eff_use_cache, explicit_creds, auth_key,
 		) = self._resolve_smb_credentials(username, password, nthash, lmhash, aesKey, domain, useCache)
 
+		if getattr(self, '_smb_pool', None) is None:
+			self._smb_pool = SMBConnectionPool(
+				max_connections=20,
+				cleanup_interval=0,
+				keepalive_interval=0,
+			)
+
 		if force_new:
 			self._smb_pool.remove_connection(host, auth_key=auth_key)
 		
@@ -3171,15 +3336,37 @@ class CONNECTION:
 		try:
 			session = self.ldap_session
 			if isinstance(session, ldap3.Connection):
-				if self.args.stack_trace:
-					logging.debug(f"[Connection] Sending Abandon(1) operation to keep the connection alive")
-				abandon = ldap3.operation.abandon.abandon_operation(1)
-				return bool(session.send('abandonRequest', abandon, None))
+				if not getattr(session, 'bound', False) or getattr(session, 'closed', False):
+					return False
+				logging.debug("[Connection] Sending RootDSE currentTime keep-alive probe")
+				sock = getattr(session, 'socket', None)
+				old_timeout = None
+				timeout_changed = False
+				if sock is not None and hasattr(sock, 'gettimeout') and hasattr(sock, 'settimeout'):
+					try:
+						old_timeout = sock.gettimeout()
+						probe_timeout = min(old_timeout, 5) if old_timeout is not None else 5
+						sock.settimeout(probe_timeout)
+						timeout_changed = True
+					except OSError:
+						timeout_changed = False
+				try:
+					return bool(session.search(
+						search_base='',
+						search_filter='(objectClass=*)',
+						search_scope=ldap3.BASE,
+						attributes=['currentTime']
+					))
+				finally:
+					if timeout_changed and getattr(session, 'socket', None) is sock:
+						try:
+							sock.settimeout(old_timeout)
+						except OSError:
+							pass
 			elif hasattr(session, 'keep_alive'):
 				return bool(session.keep_alive())
 			else:
-				if self.args.stack_trace:
-					logging.debug(f"[Connection] Using is_connection_alive() to keep connection alive")
+				logging.debug("[Connection] Using is_connection_alive() to keep connection alive")
 				return self.is_connection_alive()
 		except Exception as e:
 			logging.debug(f"[Connection] Connection keep-alive check failed: {str(e)}")
@@ -3199,6 +3386,15 @@ class CONNECTION:
 		Returns:
 			dict: Statistics about SMB connections
 		"""
+		if getattr(self, '_smb_pool', None) is None:
+			return {
+				'protocol': 'SMB',
+				'status': 'not_initialized',
+				'total_connections': 0,
+				'max_connections': 0,
+				'failed_attempts': 0,
+				'hosts': {},
+			}
 		return self._smb_pool.get_pool_stats()
 
 	def remove_smb_connection(self, host):
@@ -3208,7 +3404,8 @@ class CONNECTION:
 		Args:
 			host: Target host name or IP
 		"""
-		self._smb_pool.remove_connection(host)
+		if getattr(self, '_smb_pool', None) is not None:
+			self._smb_pool.remove_connection(host)
 
 class LDAPRelayServer(LDAPRelayClient):
 	def initConnection(self):

@@ -27,7 +27,43 @@ class KeepaliveTests(unittest.TestCase):
 
 	def test_one_shot_queries_and_child_connections_skip_keepalive(self):
 		self.assertEqual(self.ldap_keepalive(Namespace(keepalive_interval=300, query='Get-Domain')), 0)
-		self.assertEqual(self.ldap_keepalive(Namespace(keepalive_interval=300, query=None), _is_child=True), 0)
+		args = Namespace(
+			keepalive_interval=300,
+			query=None,
+			username='alice',
+			password='secret',
+			domain='example.test',
+			lmhash='',
+			nthash='',
+			use_kerberos=False,
+			use_simple_auth=False,
+			use_ldap=True,
+			use_ldaps=False,
+			use_gc=False,
+			use_gc_ldaps=False,
+			use_adws=False,
+			port=None,
+			hashes=None,
+			auth_aes_key=None,
+			no_pass=False,
+			nameserver=None,
+			ldap_address='10.0.0.1',
+			use_system_ns=False,
+			stack_trace=False,
+			ldap_user_dn=None,
+			pfx=None,
+			relay=False,
+			relay_host=None,
+			relay_port=None,
+			dc_ip='10.0.0.1',
+			obfuscate=False,
+		)
+		with patch.object(connections, 'ConnectionPool') as ldap_pool, patch.object(connections, 'SMBConnectionPool') as smb_pool:
+			child = connections.CONNECTION(args, _is_child=True)
+		ldap_pool.assert_not_called()
+		smb_pool.assert_not_called()
+		self.assertIsNone(child._connection_pool)
+		self.assertIsNone(child._smb_pool)
 
 	def test_one_shot_queries_and_explicit_zero_also_disable_smb_keepalive(self):
 		for args in (Namespace(keepalive_interval=300, query='Get-Domain'), Namespace(keepalive_interval=0, query=None)):

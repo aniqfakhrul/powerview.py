@@ -153,6 +153,7 @@ class PowerView:
 			self.is_admin = self._check_admin_status()
 
 		self.domain_instances = {}
+		self._unreachable_domains = {}
 		self._parent_powerview = None  # Set by get_domain_powerview() for cross-domain instances
 		self.plugin_registry = None
 
@@ -414,7 +415,40 @@ class PowerView:
 			)
 		return host
 
-	def get_domain_powerview(self, domain, max_retries=3):
+	def _get_foreign_ldap_session(self, target_domain, timeout=10, local_failed=None):
+		domain_key = target_domain.casefold()
+		foreign_pv = self.domain_instances.get(domain_key)
+		if foreign_pv and not foreign_pv.ldap_session.closed:
+			return foreign_pv.ldap_session
+		if self._parent_powerview and domain_key == self._parent_powerview.domain.casefold():
+			return self._parent_powerview.ldap_session
+
+		if local_failed is not None and domain_key in local_failed:
+			raise ConnectionError(f"Domain {target_domain} unreachable (cached)")
+
+		unreachable_cache = getattr(self, '_unreachable_domains', None)
+		now = time.monotonic()
+		if unreachable_cache is not None:
+			expires_at = unreachable_cache.get(domain_key)
+			if expires_at is not None:
+				if now < expires_at:
+					raise ConnectionError(f"Domain {target_domain} recently unreachable")
+				unreachable_cache.pop(domain_key, None)
+
+		try:
+			try:
+				domain_conn = self.conn.get_domain_connection(target_domain, timeout=timeout, max_retries=1)
+			except TypeError:
+				domain_conn = self.conn.get_domain_connection(target_domain)
+			return domain_conn.ldap_session
+		except Exception:
+			if local_failed is not None:
+				local_failed.add(domain_key)
+			if unreachable_cache is not None:
+				unreachable_cache[domain_key] = now + 60.0
+			raise
+
+	def get_domain_powerview(self, domain, max_retries=1):
 		"""Get or create a PowerView instance for a specific domain with robust
 		error handling and connection verification
 		
@@ -442,12 +476,17 @@ class PowerView:
 				if domain in self.domain_instances:
 					del self.domain_instances[domain]
 		
+		attempts = max(1, int(max_retries))
+		conn_retries = 2 if attempts == 1 else 1
 		backoff_factor = 1.5
 		retry_count = 0
 		
-		while retry_count < max_retries:
+		while retry_count < attempts:
 			try:
-				domain_conn = self.conn.get_domain_connection(domain)
+				try:
+					domain_conn = self.conn.get_domain_connection(domain, max_retries=conn_retries)
+				except TypeError:
+					domain_conn = self.conn.get_domain_connection(domain)
 				
 				if not hasattr(domain_conn, 'ldap_session') or not domain_conn.ldap_session:
 					raise ConnectionError(f"Connection to domain {domain} doesn't have an initialized LDAP session")
@@ -465,12 +504,12 @@ class PowerView:
 				
 			except Exception as e:
 				retry_count += 1
-				if retry_count >= max_retries:
-					logging.error(f"Failed to create PowerView for domain {domain} after {max_retries} attempts: {str(e)}")
+				if retry_count >= attempts:
+					logging.error(f"Failed to create PowerView for domain {domain} after {attempts} attempts: {str(e)}")
 					raise
 				
 				wait_time = (backoff_factor ** retry_count) * 0.5
-				logging.debug(f"Retrying connection to {domain} in {wait_time:.2f} seconds (attempt {retry_count+1}/{max_retries})")
+				logging.debug(f"Retrying connection to {domain} in {wait_time:.2f} seconds (attempt {retry_count+1}/{attempts})")
 				time.sleep(wait_time)
 
 	def execute_in_domain(self, domain, func, *args, **kwargs):
@@ -2235,6 +2274,7 @@ class PowerView:
 		domain_users = self.get_domainuser()
 
 		entries = []
+		failed_domains = set()
 		for user in domain_users:
 			user_san = user['attributes']['sAMAccountName']
 			user_memberof = user['attributes'].get('memberOf', [])
@@ -2248,20 +2288,9 @@ class PowerView:
 				group_root_dn = dn2rootdn(group)
 				if group_domain.casefold() != self.domain.casefold():
 					try:
-						# Use cached cross-domain instance if available
-						foreign_pv = self.domain_instances.get(group_domain.casefold())
-						if foreign_pv and not foreign_pv.ldap_session.closed:
-							ldap_session = foreign_pv.ldap_session
-						elif self._parent_powerview and group_domain.casefold() == self._parent_powerview.domain.casefold():
-							ldap_session = self._parent_powerview.ldap_session
-						else:
-							import concurrent.futures
-							executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-							try:
-								future = executor.submit(self.conn.get_domain_connection, group_domain)
-								ldap_session = future.result(timeout=10).ldap_session
-							finally:
-								executor.shutdown(wait=False)
+						ldap_session = self._get_foreign_ldap_session(
+							group_domain, timeout=10, local_failed=failed_domains
+						)
 					except Exception as e:
 						logging.warning(f"[Get-DomainForeignUser] Cannot reach domain {group_domain}: {e}")
 						# Add a stub entry with available info
@@ -2337,29 +2366,19 @@ class PowerView:
 					break
 
 			if haveForeign:
+				failed_domains = set()
 				for member_dn in group_members:
 					member_root_dn = dn2rootdn(member_dn)
 					member_domain = dn2domain(member_dn)
 					ldap_filter = f"(&(objectCategory=*)(|(distinguishedName={escape_filter_chars(member_dn)})))"
 
 					if len(member_domain) != 0 and member_domain.casefold() != self.domain.casefold():
-						# Try to resolve foreign member via cross-domain LDAP.
-						# Use cached domain instances first; fall back to a pooled connection
-						# with a timeout guard to prevent hangs on unreachable domains.
+						# Try to resolve foreign member via cross-domain LDAP with bounded timeout
+						# and cached negative failures for unreachable domains.
 						try:
-							foreign_pv = self.domain_instances.get(member_domain.casefold())
-							if foreign_pv and not foreign_pv.ldap_session.closed:
-								ldap_session = foreign_pv.ldap_session
-							elif self._parent_powerview and member_domain.casefold() == self._parent_powerview.domain.casefold():
-								ldap_session = self._parent_powerview.ldap_session
-							else:
-								import concurrent.futures
-								executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-								try:
-									future = executor.submit(self.conn.get_domain_connection, member_domain)
-									ldap_session = future.result(timeout=10).ldap_session
-								finally:
-									executor.shutdown(wait=False)
+							ldap_session = self._get_foreign_ldap_session(
+								member_domain, timeout=10, local_failed=failed_domains
+							)
 						except Exception as e:
 							logging.warning(f"[Get-DomainGroupMember] Cannot reach domain {member_domain} for foreign member {member_dn}: {e}")
 							# Build a stub entry from the DN itself so we don't lose the member
@@ -8859,7 +8878,23 @@ class PowerView:
 		try:
 			logging.debug(f"[Login-As] Binding as {domain}\\{username}")
 			self.conn.switch_identity(domain, username, password or '', lmhash or '', nthash or '')
-			logging.info(f"[Login-As] Successfully logged in as {self.conn.who_am_i()}")
+			if hasattr(self, 'domain_instances') and isinstance(self.domain_instances, dict):
+				self.domain_instances.clear()
+			if hasattr(self, '_unreachable_domains') and isinstance(self._unreachable_domains, dict):
+				self._unreachable_domains.clear()
+			self.username = self.conn.username
+			self.password = self.conn.password
+			self.lmhash = self.conn.lmhash
+			self.nthash = self.conn.nthash
+			self.auth_aes_key = self.conn.auth_aes_key
+			self.use_kerberos = self.conn.use_kerberos
+			_ = self.ldap_session
+			self.whoami = self.conn.who_am_i()
+			if getattr(self.args, 'no_admin_check', False):
+				self.is_admin = False
+			else:
+				self.is_admin = self._check_admin_status()
+			logging.info(f"[Login-As] Successfully logged in as {self.whoami}")
 			return True
 		except Exception as e:
 			if self.args.stack_trace:
