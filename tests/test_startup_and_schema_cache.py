@@ -246,6 +246,21 @@ class StartupAndSchemaCacheTests(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
+    def test_web_and_accesscontrol_do_not_import_ldapattack_and_impacket_debug_is_silenced(self):
+        script = (
+            "import logging, sys, tempfile; "
+            "from powerview.utils.logging import LOG; "
+            "tmp = tempfile.TemporaryDirectory(); "
+            "LOG('test', root_folder=tmp.name).setup_logger('DEBUG'); "
+            "assert logging.getLogger('impacket').level == logging.INFO; "
+            "import powerview.utils.accesscontrol, powerview.web.api.server; "
+            "assert 'powerview.modules.ldapattack' not in sys.modules; "
+            "assert 'impacket.examples.ntlmrelayx.attacks' not in sys.modules; "
+            "tmp.cleanup()"
+        )
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

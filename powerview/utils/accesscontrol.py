@@ -1,10 +1,57 @@
 #!/usr/bin/env python3
 
+from enum import Enum
 import logging
 
 from impacket.ldap import ldaptypes
 from impacket.uuid import bin_to_string
-from powerview.modules.ldapattack import ACE_FLAGS, OBJECT_ACE_FLAGS, SIMPLE_PERMISSIONS, ACCESS_MASK
+
+
+class ACE_FLAGS(Enum):
+	CONTAINER_INHERIT_ACE = ldaptypes.ACE.CONTAINER_INHERIT_ACE
+	FAILED_ACCESS_ACE_FLAG = ldaptypes.ACE.FAILED_ACCESS_ACE_FLAG
+	INHERIT_ONLY_ACE = ldaptypes.ACE.INHERIT_ONLY_ACE
+	INHERITED_ACE = ldaptypes.ACE.INHERITED_ACE
+	NO_PROPAGATE_INHERIT_ACE = ldaptypes.ACE.NO_PROPAGATE_INHERIT_ACE
+	OBJECT_INHERIT_ACE = ldaptypes.ACE.OBJECT_INHERIT_ACE
+	SUCCESSFUL_ACCESS_ACE_FLAG = ldaptypes.ACE.SUCCESSFUL_ACCESS_ACE_FLAG
+
+
+class OBJECT_ACE_FLAGS(Enum):
+	ACE_OBJECT_TYPE_PRESENT = ldaptypes.ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT
+	ACE_INHERITED_OBJECT_TYPE_PRESENT = ldaptypes.ACCESS_ALLOWED_OBJECT_ACE.ACE_INHERITED_OBJECT_TYPE_PRESENT
+
+
+class ACCESS_MASK(Enum):
+	GenericRead = 0x80000000
+	GenericWrite = 0x40000000
+	GenericExecute = 0x20000000
+	GenericAll = 0x10000000
+	MaximumAllowed = 0x02000000
+	AccessSystemSecurity = 0x01000000
+	Synchronize = 0x00100000
+	WriteOwner = 0x00080000
+	WriteDACL = 0x00040000
+	ReadControl = 0x00020000
+	Delete = 0x00010000
+	AllExtendedRights = 0x00000100
+	ListObject = 0x00000080
+	DeleteTree = 0x00000040
+	WriteProperties = 0x00000020
+	ReadProperties = 0x00000010
+	Self = 0x00000008
+	ListChildObjects = 0x00000004
+	DeleteChild = 0x00000002
+	CreateChild = 0x00000001
+
+
+class SIMPLE_PERMISSIONS(Enum):
+	FullControl = 0xf01ff
+	Modify = 0x0301bf
+	ReadAndExecute = 0x0200a9
+	ReadAndWrite = 0x02019f
+	Read = 0x20094
+	Write = 0x200bc
 
 class AccessControl:
 	@staticmethod

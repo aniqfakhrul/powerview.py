@@ -121,6 +121,8 @@ class LOG:
 
         logger = logging.getLogger()
         logger.setLevel(logging.DEBUG)
+        # Keep impacket's import-time plugin discovery debug noise out of -d output.
+        logging.getLogger('impacket').setLevel(logging.INFO)
 
         for handler in list(logger.handlers):
             if getattr(handler, '_powerview_handler', False):
