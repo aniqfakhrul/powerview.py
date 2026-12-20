@@ -17,7 +17,6 @@ def adws_paged_search_generator(connection,
     if connection.check_names and search_base:
         search_base = safe_dn(search_base)
 
-    responses = []
     cookie = None
     total_results = 0
     while True:

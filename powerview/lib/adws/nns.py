@@ -5,7 +5,6 @@ import struct
 from datetime import datetime, timezone
 from hmac import compare_digest
 
-import impacket.examples.logger
 import impacket.ntlm
 import impacket.spnego
 import impacket.structure
@@ -17,26 +16,6 @@ from powerview.lib.krb5.gss import accept_ap_rep
 
 from .encoder.records.utils import Net7BitInteger
 from .transport import receive_exactly
-
-
-def hexdump(data, length=16):
-	def to_ascii(byte):
-		if 32 <= byte <= 126:
-			return chr(byte)
-		else:
-			return "."
-
-	def format_line(offset, line_bytes):
-		hex_part = " ".join(f"{byte:02X}" for byte in line_bytes)
-		ascii_part = "".join(to_ascii(byte) for byte in line_bytes)
-		return f"{offset:08X}  {hex_part:<{length*3}}  {ascii_part}"
-
-	lines = []
-	for i in range(0, len(data), length):
-		line_bytes = data[i : i + length]
-		lines.append(format_line(i, line_bytes))
-
-	return "\n".join(lines)
 
 
 class NNS_pkt(impacket.structure.Structure):

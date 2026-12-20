@@ -7,7 +7,6 @@ import impacket.structure
 
 from .encoder import Encoder
 from .nns import NNS
-from .core.server import Server
 
 """
 [MC-NMF]: .NET Message Framing Protocol.  This is the initiator (client) implementation.
@@ -472,10 +471,6 @@ class NMFConnection:
 
 		# wait for ack
 		self._throw_if_not(NMFPreambleAck, self._recv())
-
-	def _end_record(self) -> None:
-		"""Send an end record"""
-		NMFEnd().send(self._transport)
 
 	def send(self, data: str):
 		"""Send data to server in an envelope msg.  This assumes that

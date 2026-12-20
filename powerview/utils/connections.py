@@ -295,19 +295,7 @@ class ConnectionPool:
 	
 	def _cleanup_expired_connections(self):
 		"""Remove only truly dead connections from the pool"""
-		# Snapshot entries under lock, check liveness outside
-		candidates = []
-		with self._pool_lock:
-			for domain, entry in list(self._pool.items()):
-				candidates.append((domain, entry))
-
-		dead_domains = []
-		for domain, entry in candidates:
-			if not entry.is_alive():
-				dead_domains.append((domain, entry))
-
-		for domain, entry in dead_domains:
-			self.remove_connection(domain, expected=entry)
+		self.health_check()
 	
 	def _reset_connection_attempts(self):
 		"""Reset connection attempt counters for domains after timeout"""
@@ -870,7 +858,6 @@ class CONNECTION:
 			keepalive_interval=0 if _is_child or getattr(args, 'query', None) else getattr(args, 'keepalive_interval', 0)
 		)
 
-		self._current_domain = None
 		self.username = args.username
 		self.password = args.password
 		self.domain = args.domain
@@ -944,36 +931,30 @@ class CONNECTION:
 			if not _ldap_address:
 				logging.error(f"Couldn't resolve {args.ldap_address}")
 				raise ConnectionSetupError(f"Couldn't resolve {args.ldap_address}")
-			self.targetIp = _ldap_address
 			self.ldap_address = _ldap_address
 			args.ldap_address = _ldap_address
 		else:
-			self.targetIp = args.ldap_address
 			self.ldap_address = args.ldap_address
 
 		if args.dc_ip:
 			self.dc_ip = args.dc_ip
 		else:
-			self.dc_ip = self.targetIp
+			self.dc_ip = self.ldap_address
 			args.dc_ip = self.dc_ip
 	   
 		self.kdcHost = self.dc_ip
 		self.targetDomain = None
-		self.flatname = None
 
 		# if no protocol is specified, use ldaps
 		if not self.use_ldap and not self.use_ldaps and not self.use_gc and not self.use_gc_ldaps and not self.use_adws:
 			self.use_ldaps = True
 
-		self.args = args
 		self.obfuscation = ObfuscationSettings.from_args(args)
 		self.ldap_session = None
 		self.ldap_server = None
 
-		self.rpc_conn = None
 		self.wmi_conn = None
 		self.dcom = None
-		self.samr = None
 		self.TGT = None
 		self.TGS = None
 
@@ -1209,18 +1190,6 @@ class CONNECTION:
 			return schema
 		return json.loads(schema.to_json())
 
-	def refresh_domain(self):
-		try:
-			self.domain = dn2domain(self.ldap_server.info.other.get('defaultNamingContext')[0])
-		except Exception:
-			pass
-
-	def set_flatname(self, flatname):
-		self.flatname = flatname
-
-	def get_flatname(self):
-		return self.flatname
-
 	def set_domain(self, domain):
 		self.domain = domain.lower()
 
@@ -1229,7 +1198,7 @@ class CONNECTION:
 		# Only the original connection can expand a short Kerberos realm for its children.
 		if (self.use_kerberos and auth_domain and '.' not in auth_domain
 				and not getattr(self, 'targetDomain', None) and self.domain and is_valid_fqdn(self.domain)):
-			flatname = getattr(self, 'flatname', None) or self.domain.partition('.')[0]
+			flatname = self.domain.partition('.')[0]
 			if auth_domain.casefold() == flatname.casefold():
 				return self.domain
 		return auth_domain
@@ -1286,45 +1255,12 @@ class CONNECTION:
 			domain: The target domain name or None to reset to primary domain
 		"""
 		self.targetDomain = domain
-			
-	def get_targetDomain(self):
-		"""
-		Get the current target domain if set for cross-domain operations.
-		
-		Returns:
-			String: The target domain name or None if operating in primary domain
-		"""
-		return self.targetDomain
-
-	def set_username(self, username):
-		self.username = username
 
 	def get_username(self):
 		return self.username
 
-	def set_password(self, password):
-		self.password = password
-
-	def get_password(self):
-		return self.password
-
 	def get_TGT(self):
 		return self.TGT
-
-	def set_TGT(self, TGT):
-		self.TGT = TGT
-
-	def get_TGS(self):
-		return self.TGS
-
-	def set_TGS(self, TGS):
-		self.TGS = TGS
-
-	def set_dc_ip(self, dc_ip):
-		self.dc_ip = dc_ip
-
-	def get_dc_ip(self):
-		return self.dc_ip
 
 	def set_ldap_address(self, ldap_address):
 		self.ldap_address = ldap_address
@@ -1333,14 +1269,10 @@ class CONNECTION:
 		return self.ldap_address
 
 	def update_temp_ldap_address(self, server):
-		ldap_address = ""
-		if self.use_kerberos:
-			if is_valid_fqdn(server):
-				ldap_address = server
-			else:
-				logging.error("Kerberos authentication requires a valid FQDN, not an IP address.")
-				return None
-		
+		if self.use_kerberos and not is_valid_fqdn(server):
+			logging.error("Kerberos authentication requires a valid FQDN, not an IP address.")
+			return None
+
 		if is_valid_fqdn(server):
 			ldap_address = get_principal_dc_address(
 				server, 
@@ -1393,9 +1325,6 @@ class CONNECTION:
 		if self.use_system_ns:
 			return get_system_nameserver()
 		return self.nameserver
-
-	def set_nameserver(self, nameserver):
-		self.nameserver = nameserver
 
 	@session_locked
 	def who_am_i(self):
@@ -1559,12 +1488,6 @@ class CONNECTION:
 			except Exception as e:
 				logging.error(f"Error shutting down relay server: {str(e)}")
 
-		if hasattr(self, 'rpc_conn') and self.rpc_conn:
-			try:
-				self.rpc_conn.disconnect()
-			except Exception:
-				pass
-
 		if getattr(self, 'wmi_conn', None) or getattr(self, 'dcom', None):
 			self.disconnect_wmi_session()
 
@@ -1726,15 +1649,11 @@ class CONNECTION:
 			auth_domain = self._bind_domain()
 			if self.use_kerberos:
 				return self.init_ldap_kerberos(target, tls, auth_domain, self.username, self.password, self.lmhash, self.nthash, self.auth_aes_key, self.kdcHost)
-			return self.init_ldap_connection(target, tls, auth_domain, self.username, self.password, self.lmhash, self.nthash, auth_aes_key=self.auth_aes_key, auth_method=self.auth_method)
+			return self.init_ldap_connection(target, tls, auth_domain, self.username, self.password, self.lmhash, self.nthash, auth_method=self.auth_method)
 
 		if self.use_ldaps is True or self.use_gc_ldaps is True:
 			try:
 				self.ldap_server, self.ldap_session = _bind(self._ldaps_tls())
-
-				# check if domain is empty
-				if not self.domain or not is_valid_fqdn(self.domain):
-					self.refresh_domain()
 				self.username = self._extract_username_from_whoami()
 				self.domain = dn2domain(self.ldap_server.info.other["defaultNamingContext"][0])
 				return self.ldap_server, self.ldap_session
@@ -1881,9 +1800,7 @@ class CONNECTION:
 			return host2ip(target, nameserver=nameserver, use_system_ns=getattr(self, 'use_system_ns', False), no_prompt=True) or target
 		return target
 
-	def init_ldap_kerberos(self, target, tls=None, domain=None, username=None, password=None, lmhash=None, nthash=None, aesKey=None, kdcHost=None, sign_and_seal=None, channel_binding=None, _retry_depth=0):
-		if _retry_depth > 3:
-			raise ConnectionSetupError("Maximum Kerberos LDAP retry depth exceeded")
+	def init_ldap_kerberos(self, target, tls=None, domain=None, username=None, password=None, lmhash=None, nthash=None, aesKey=None, kdcHost=None, sign_and_seal=None, channel_binding=None):
 		from impacket.krb5.ccache import CCache
 		from impacket.krb5.kerberosv5 import getKerberosTGT, getKerberosTGS
 		from impacket.krb5.types import Principal
@@ -2247,9 +2164,7 @@ class CONNECTION:
 
 		return channel_binding_value is not None
 
-	def init_ldap_schannel_connection(self, target, tls, _retry_depth=0):
-		if _retry_depth > 3:
-			raise ConnectionSetupError("Maximum schannel retry depth exceeded")
+	def init_ldap_schannel_connection(self, target, tls):
 		ldap_server_kwargs = {
 			"connect_timeout": getattr(self.args, "ldap_timeout", 30),
 			"host": target,
@@ -2314,7 +2229,7 @@ class CONNECTION:
 		self._set_session_security_state(ldap_session)
 		return ldap_server, ldap_session
 
-	def init_adws_connection(self, target, domain=None, username=None, password=None, lmhash=None, nthash=None, auth_method=ldap3.NTLM, aesKey='', kdcHost=None, use_kerberos=False, no_pass=False):
+	def init_adws_connection(self, target, domain=None, username=None, password=None, lmhash=None, nthash=None, aesKey='', kdcHost=None, use_kerberos=False, no_pass=False):
 		self.proto = "ADWS"
 
 		adws_server_kwargs = {
@@ -2356,7 +2271,7 @@ class CONNECTION:
 				logging.error(f"Error during ADWS authentication with error: {str(e)}")
 			raise ConnectionSetupError(f"ADWS authentication failed: {str(e)}")
 
-	def init_ldap_connection(self, target, tls, domain=None, username=None, password=None, lmhash=None, nthash=None, auth_aes_key=None, sign_and_seal=None, channel_binding=None, auth_method=ldap3.NTLM, _retry_depth=0):
+	def init_ldap_connection(self, target, tls, domain=None, username=None, password=None, lmhash=None, nthash=None, sign_and_seal=None, channel_binding=None, auth_method=ldap3.NTLM, _retry_depth=0):
 		if _retry_depth > 3:
 			raise ConnectionSetupError("Maximum LDAP connection retry depth exceeded")
 		ldap_server_kwargs = {
@@ -2400,7 +2315,7 @@ class CONNECTION:
 		ldap_connection_kwargs.update(security)
 		if auth_method == ldap3.SIMPLE and not use_ssl:
 			logging.warning("SIMPLE bind over plain LDAP sends the password in cleartext")
-		retry_kwargs = dict(target=target, tls=tls, domain=domain, username=username, password=password, lmhash=lmhash, nthash=nthash, auth_aes_key=auth_aes_key, sign_and_seal=sign_and_seal, channel_binding=channel_binding, auth_method=auth_method, _retry_depth=_retry_depth + 1)
+		retry_kwargs = dict(target=target, tls=tls, domain=domain, username=username, password=password, lmhash=lmhash, nthash=nthash, sign_and_seal=sign_and_seal, channel_binding=channel_binding, auth_method=auth_method, _retry_depth=_retry_depth + 1)
 		
 		logging.debug(f"Connecting to {ldap_server_kwargs['host']}, Port: {ldap_server_kwargs['port']}, SSL: {ldap_server_kwargs['use_ssl']}")
 		if nthash:
@@ -2539,7 +2454,7 @@ class CONNECTION:
 		else:
 			useKerberos = self.use_kerberos
 
-		ports = [445, 139] if not hasattr(self.args, 'smb_port') else [self.args.smb_port]
+		ports = [445, 139]
 		
 		for port in ports:
 			conn = None

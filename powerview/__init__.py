@@ -90,7 +90,6 @@ def main():
     conn = None
     try:
         conn = CONNECTION(args)
-        init_ldap_address = args.ldap_address
         powerview = PowerView(conn, args, log_handler=log_handler)
         if powerview.ldap_session and powerview.ldap_session.bound:
             powerview.add_domain_connection(powerview.conn.get_domain())
@@ -742,8 +741,6 @@ def main():
                         finally:
                             temp_powerview = None
                             current_target_domain = None
-                            conn.set_ldap_address(init_ldap_address)
-                            conn.set_targetDomain(None)
             except KeyboardInterrupt as error:
                 print(file=sys.stderr)
                 recover_interrupted_session(error)
