@@ -505,23 +505,6 @@ class NMFConnection:
 		Returns:
 			NMFRecord: Correct NMF object
 		"""
-
-		jump_table = {
-			0x0: NMFVersion,
-			0x1: NMFMode,
-			0x2: NMFVia,
-			0x3: NMFKnownEncoding,
-			0x4: NMFExtensibleEncoding,
-			0x5: NMFUnsizedEnvelope,
-			0x6: NMFSizedEnvelope,
-			0x7: NMFEnd,
-			0x8: NMFFault,
-			0x9: NMFUpgradeRequest,
-			0xA: NMFUpgradeResponse,
-			0xB: NMFPreambleAck,
-			0xC: NMFPreambleEnd,
-		}
-
 		data: bytes = self._transport.recv(4096)
 		if not data:
 			raise ConnectionError("ADWS connection closed by server")
@@ -529,4 +512,21 @@ class NMFConnection:
 		record_type: int = data[0]
 
 		# simplifed object factory, takes type and returns NMFRecords
-		return jump_table.get(record_type, NMFUnknownRecord)(data=data)
+		return _NMF_RECORD_TYPES.get(record_type, NMFUnknownRecord)(data=data)
+
+
+_NMF_RECORD_TYPES = {
+	0x0: NMFVersion,
+	0x1: NMFMode,
+	0x2: NMFVia,
+	0x3: NMFKnownEncoding,
+	0x4: NMFExtensibleEncoding,
+	0x5: NMFUnsizedEnvelope,
+	0x6: NMFSizedEnvelope,
+	0x7: NMFEnd,
+	0x8: NMFFault,
+	0x9: NMFUpgradeRequest,
+	0xA: NMFUpgradeResponse,
+	0xB: NMFPreambleAck,
+	0xC: NMFPreambleEnd,
+}

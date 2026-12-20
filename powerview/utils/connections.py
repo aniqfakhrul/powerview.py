@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
 from powerview.utils.session import session_lock, session_locked, share_session_lock
-from impacket.smbconnection import SMBConnection, SessionError
-from impacket.dcerpc.v5 import samr, epm, transport
-from impacket.dcerpc.v5.rpcrt import RPC_C_AUTHN_WINNT, RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_AUTHN_GSS_NEGOTIATE
-from impacket.dcerpc.v5.dtypes import NULL
 from impacket.spnego import SPNEGO_NegTokenResp
-from impacket.uuid import uuidtup_to_bin
 # for relay used
 from impacket.examples.ntlmrelayx.servers.httprelayserver import HTTPRelayServer
 from impacket.examples.ntlmrelayx.clients.ldaprelayclient import LDAPRelayClient
@@ -13,9 +8,6 @@ from impacket.examples.ntlmrelayx.utils.config import NTLMRelayxConfig
 from impacket.examples.ntlmrelayx.utils.targetsutils import TargetsProcessor
 from impacket.ntlm import NTLMAuthChallenge, NTLMAuthNegotiate, NTLMSSP_NEGOTIATE_SIGN, NTLMSSP_NEGOTIATE_ALWAYS_SIGN, NTLMAuthChallengeResponse, NTLMSSP_NEGOTIATE_KEY_EXCH, NTLMSSP_NEGOTIATE_VERSION, NTLMSSP_NEGOTIATE_UNICODE
 from impacket.nt_errors import STATUS_SUCCESS, STATUS_ACCESS_DENIED
-from impacket.dcerpc.v5.dcomrt import DCOMConnection
-from impacket.dcerpc.v5.dcom import wmi
-from impacket.dcerpc.v5.dcom.wmi import DCERPCSessionError
 
 from powerview.utils.helpers import (
 	get_machine_name,
@@ -33,15 +25,13 @@ from powerview.lib.resolver import (
 	TRUST,
 	EXCHANGE
 )
-from powerview.utils.certificate import (
-	load_pfx,
-	key_to_pem,
-	cert_to_pem
-)
 import contextlib
 import hashlib
+import importlib
+import importlib.util
 import random
 import ssl
+import sys
 import threading
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -59,16 +49,217 @@ from impacket import ntlm as _impacket_ntlm
 
 from ldap3.operation import bind
 from ldap3.core.results import RESULT_SUCCESS, RESULT_STRONGER_AUTH_REQUIRED
-import powerview.lib.adws as adws
-from ldap3 import Connection as LDAP3Connection
-from powerview.lib.adws.core.connection import Connection as ADWSConnection
-from powerview.lib.krb5.gss import GSSError, accept_ap_rep
+from ldap3 import Connection as LDAP3Connection, Server as LDAP3Server
 from powerview.lib.ldap3.filters import restore_filter_escape_decoding
 from powerview.lib.ldap3.sasl import SaslSocket, install_ldap_protection
-from powerview.lib.ldapx import attach as attach_obfuscation, detach as detach_obfuscation
 from powerview.utils.obfuscation import ObfuscationSettings
 
 restore_filter_escape_decoding()
+
+_LAZY_IMPORTS = {
+	'SMBConnection': ('impacket.smbconnection', 'SMBConnection'),
+	'SessionError': ('impacket.smbconnection', 'SessionError'),
+	'samr': ('impacket.dcerpc.v5.samr', None),
+	'epm': ('impacket.dcerpc.v5.epm', None),
+	'transport': ('impacket.dcerpc.v5.transport', None),
+	'RPC_C_AUTHN_WINNT': ('impacket.dcerpc.v5.rpcrt', 'RPC_C_AUTHN_WINNT'),
+	'RPC_C_AUTHN_LEVEL_PKT_PRIVACY': ('impacket.dcerpc.v5.rpcrt', 'RPC_C_AUTHN_LEVEL_PKT_PRIVACY'),
+	'RPC_C_AUTHN_GSS_NEGOTIATE': ('impacket.dcerpc.v5.rpcrt', 'RPC_C_AUTHN_GSS_NEGOTIATE'),
+	'NULL': ('impacket.dcerpc.v5.dtypes', 'NULL'),
+	'uuidtup_to_bin': ('impacket.uuid', 'uuidtup_to_bin'),
+	'DCOMConnection': ('impacket.dcerpc.v5.dcomrt', 'DCOMConnection'),
+	'wmi': ('impacket.dcerpc.v5.dcom.wmi', None),
+	'DCERPCSessionError': ('impacket.dcerpc.v5.dcom.wmi', 'DCERPCSessionError'),
+	'load_pfx': ('powerview.utils.certificate', 'load_pfx'),
+	'key_to_pem': ('powerview.utils.certificate', 'key_to_pem'),
+	'cert_to_pem': ('powerview.utils.certificate', 'cert_to_pem'),
+	'adws': ('powerview.lib.adws', None),
+	'ADWSConnection': ('powerview.lib.adws.core.connection', 'Connection'),
+	'GSSError': ('powerview.lib.krb5.gss', 'GSSError'),
+	'accept_ap_rep': ('powerview.lib.krb5.gss', 'accept_ap_rep'),
+	'attach_obfuscation': ('powerview.lib.ldapx', 'attach'),
+	'detach_obfuscation': ('powerview.lib.ldapx', 'detach'),
+}
+
+def _lazy(name):
+	ns = globals()
+	if name in ns:
+		return ns[name]
+	mod_name, attr_name = _LAZY_IMPORTS[name]
+	mod = importlib.import_module(mod_name)
+	val = getattr(mod, attr_name) if attr_name else mod
+	ns[name] = val
+	return val
+
+def __getattr__(name):
+	if name in _LAZY_IMPORTS:
+		return _lazy(name)
+	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+def _is_adws_connection(obj):
+	mod = sys.modules.get('powerview.lib.adws.core.connection')
+	return mod is not None and isinstance(obj, mod.Connection)
+
+def _is_adws_server(obj):
+	mod = sys.modules.get('powerview.lib.adws.core.server')
+	return mod is not None and isinstance(obj, mod.Server)
+
+_LDAP_FORMATTERS = {
+	"sAMAccountType": LDAP.resolve_samaccounttype,
+	"lastLogon": LDAP.ldap2datetime,
+	"whenCreated": LDAP.resolve_generalized_time,
+	"whenChanged": LDAP.resolve_generalized_time,
+	"pwdLastSet": LDAP.ldap2datetime,
+	"badPasswordTime": LDAP.ldap2datetime,
+	"lastLogonTimestamp": LDAP.ldap2datetime,
+	"objectGUID": LDAP.bin_to_guid,
+	"objectSid": LDAP.bin_to_sid,
+	"securityIdentifier": LDAP.bin_to_sid,
+	"mS-DS-CreatorSID": LDAP.bin_to_sid,
+	"ms-Mcs-AdmPwdExpirationTime": LDAP.ldap2datetime,
+	"msLAPS-PasswordExpirationTime": LDAP.ldap2datetime,
+	"msDS-ManagedPassword": LDAP.formatGMSApass,
+	"msDS-GroupMSAMembership": LDAP.parseMSAMembership,
+	"pwdProperties": LDAP.resolve_pwdProperties,
+	"userAccountControl": LDAP.resolve_uac,
+	"msDS-SupportedEncryptionTypes": LDAP.resolve_enc_type,
+	"trustAttributes": TRUST.resolve_trustAttributes,
+	"trustType": TRUST.resolve_trustType,
+	"trustDirection": TRUST.resolve_trustDirection,
+	"msExchVersion": EXCHANGE.resolve_msExchVersion,
+	"msDS-AllowedToActOnBehalfOfOtherIdentity": LDAP.resolve_msDSAllowedToActOnBehalfOfOtherIdentity,
+	"msDS-TrustForestTrustInfo": LDAP.resolve_msDSTrustForestTrustInfo,
+	"pKIExpirationPeriod": LDAP.resolve_pKIExpirationPeriod,
+	"pKIOverlapPeriod": LDAP.resolve_pKIOverlapPeriod,
+	"msDS-DelegatedMSAState": LDAP.resolve_delegated_msa_state
+}
+
+_SCHEMA_CACHE = {}
+_SCHEMA_CACHE_LOCK = threading.RLock()
+_SCHEMA_DISK_TTL = 7 * 24 * 3600
+
+def _schema_cache_dir():
+	return os.path.join(os.path.expanduser("~"), ".powerview", "cache", "schema")
+
+def _schema_cache_path(cache_key):
+	digest = hashlib.sha256(f"{cache_key[0]}\x00{cache_key[1]}".encode("utf-8", errors="surrogatepass")).hexdigest()
+	return os.path.join(_schema_cache_dir(), f"{digest}.json")
+
+def _first_info_value(info, attr):
+	for source in (getattr(info, 'other', None), getattr(info, 'raw', None)):
+		if isinstance(source, dict):
+			values = source.get(attr)
+			if values:
+				val = values[0] if isinstance(values, (list, tuple)) else values
+				if isinstance(val, bytes):
+					val = val.decode('utf-8', errors='replace')
+				val = str(val).strip()
+				if val:
+					return val
+	return None
+
+def _schema_cache_key(info):
+	if info is None:
+		return None
+	forest_dn = (
+		_first_info_value(info, 'rootDomainNamingContext')
+		or _first_info_value(info, 'defaultNamingContext')
+		or _first_info_value(info, 'schemaNamingContext')
+	)
+	schema_entry = getattr(info, 'schema_entry', None)
+	if isinstance(schema_entry, (list, tuple)):
+		schema_entry = schema_entry[0] if schema_entry else None
+	if isinstance(schema_entry, bytes):
+		schema_entry = schema_entry.decode('utf-8', errors='replace')
+	schema_entry = str(schema_entry).strip() if schema_entry else _first_info_value(info, 'subschemaSubentry')
+	if not forest_dn and not schema_entry:
+		return None
+	return ((forest_dn or '').lower(), (schema_entry or '').lower())
+
+def _format_dsa_info_with_schema(server, schema):
+	dsa_info = getattr(server, '_dsa_info', None)
+	if dsa_info is None or schema is None:
+		return
+	from ldap3.protocol.formatters.standard import format_attribute_values
+	formatter = getattr(server, 'custom_formatter', None)
+	for attribute in getattr(dsa_info, 'other', ()):
+		raw_values = dsa_info.raw.get(attribute) if isinstance(getattr(dsa_info, 'raw', None), dict) else None
+		if raw_values is not None:
+			dsa_info.other[attribute] = format_attribute_values(schema, attribute, raw_values, formatter)
+
+def _get_cached_schema(cache_key, use_disk=True):
+	if not cache_key:
+		return None
+	with _SCHEMA_CACHE_LOCK:
+		cached = _SCHEMA_CACHE.get(cache_key)
+		if cached is not None:
+			return cached
+	if not use_disk:
+		return None
+	path = _schema_cache_path(cache_key)
+	try:
+		st = os.stat(path)
+		if (time.time() - st.st_mtime) > _SCHEMA_DISK_TTL:
+			return None
+		with open(path, 'r', encoding='utf-8') as f:
+			payload = f.read()
+		from ldap3.protocol.rfc4512 import SchemaInfo
+		from ldap3.protocol.formatters.standard import format_attribute_values
+		schema = SchemaInfo.from_json(payload)
+		if schema is None or (hasattr(schema, 'is_valid') and not schema.is_valid()):
+			return None
+		for attribute in getattr(schema, 'other', ()):
+			raw_values = schema.raw.get(attribute) if isinstance(getattr(schema, 'raw', None), dict) else None
+			if raw_values is not None:
+				schema.other[attribute] = format_attribute_values(schema, attribute, raw_values, _LDAP_FORMATTERS)
+		with _SCHEMA_CACHE_LOCK:
+			_SCHEMA_CACHE[cache_key] = schema
+		return schema
+	except Exception as e:
+		logging.debug(f"[SchemaCache] Ignoring disk schema cache for {cache_key}: {e}")
+		return None
+
+def _store_cached_schema(cache_key, schema, use_disk=True):
+	if not cache_key or schema is None:
+		return
+	with _SCHEMA_CACHE_LOCK:
+		_SCHEMA_CACHE[cache_key] = schema
+	if not use_disk or not hasattr(schema, 'to_json'):
+		return
+	cache_dir = _schema_cache_dir()
+	path = _schema_cache_path(cache_key)
+	tmp_path = None
+	try:
+		os.makedirs(cache_dir, exist_ok=True)
+		fd, tmp_path = tempfile.mkstemp(prefix='.schema-', suffix='.tmp', dir=cache_dir)
+		with os.fdopen(fd, 'w', encoding='utf-8') as f:
+			f.write(schema.to_json())
+		os.replace(tmp_path, path)
+		tmp_path = None
+	except OSError as e:
+		logging.debug(f"[SchemaCache] Failed writing disk schema cache {path}: {e}")
+	finally:
+		if tmp_path is not None:
+			try:
+				os.unlink(tmp_path)
+			except OSError:
+				pass
+
+def clear_schema_cache(include_disk=False):
+	with _SCHEMA_CACHE_LOCK:
+		_SCHEMA_CACHE.clear()
+	if include_disk:
+		cache_dir = _schema_cache_dir()
+		try:
+			if os.path.isdir(cache_dir):
+				for name in os.listdir(cache_dir):
+					if name.endswith('.json'):
+						try:
+							os.unlink(os.path.join(cache_dir, name))
+						except OSError:
+							pass
+		except OSError:
+			pass
 
 _gethostname_lock = threading.Lock()
 _original_gethostname = socket.gethostname
@@ -811,10 +1002,11 @@ class SMBConnectionPool(ConnectionPool):
 def apply_obfuscation(session, settings: ObfuscationSettings | None) -> None:
 	if isinstance(session, LDAP3Connection):
 		if settings is None:
-			detach_obfuscation(session)
+			if 'detach_obfuscation' in globals() or 'powerview.lib.ldapx' in sys.modules:
+				_lazy('detach_obfuscation')(session)
 		else:
-			attach_obfuscation(session, settings.obfuscator, settings.operations)
-	elif isinstance(session, ADWSConnection):
+			_lazy('attach_obfuscation')(session, settings.obfuscator, settings.operations)
+	elif _is_adws_connection(session):
 		searches = settings is not None and "search" in settings.operations
 		session.obfuscator = settings.obfuscator if searches else None
 
@@ -872,35 +1064,7 @@ class CONNECTION:
 
 	@staticmethod
 	def _get_formatter():
-		return {
-			"sAMAccountType": LDAP.resolve_samaccounttype,
-			"lastLogon": LDAP.ldap2datetime,
-			"whenCreated": LDAP.resolve_generalized_time,
-			"whenChanged": LDAP.resolve_generalized_time,
-			"pwdLastSet": LDAP.ldap2datetime,
-			"badPasswordTime": LDAP.ldap2datetime,
-			"lastLogonTimestamp": LDAP.ldap2datetime,
-			"objectGUID": LDAP.bin_to_guid,
-			"objectSid": LDAP.bin_to_sid,
-			"securityIdentifier": LDAP.bin_to_sid,
-			"mS-DS-CreatorSID": LDAP.bin_to_sid,
-			"ms-Mcs-AdmPwdExpirationTime": LDAP.ldap2datetime,
-			"msLAPS-PasswordExpirationTime": LDAP.ldap2datetime,
-			"msDS-ManagedPassword": LDAP.formatGMSApass,
-			"msDS-GroupMSAMembership": LDAP.parseMSAMembership,
-			"pwdProperties": LDAP.resolve_pwdProperties,
-			"userAccountControl": LDAP.resolve_uac,
-			"msDS-SupportedEncryptionTypes": LDAP.resolve_enc_type,
-			"trustAttributes": TRUST.resolve_trustAttributes,
-			"trustType": TRUST.resolve_trustType,
-			"trustDirection": TRUST.resolve_trustDirection,
-			"msExchVersion": EXCHANGE.resolve_msExchVersion,
-			"msDS-AllowedToActOnBehalfOfOtherIdentity": LDAP.resolve_msDSAllowedToActOnBehalfOfOtherIdentity,
-			"msDS-TrustForestTrustInfo": LDAP.resolve_msDSTrustForestTrustInfo,
-			"pKIExpirationPeriod": LDAP.resolve_pKIExpirationPeriod,
-			"pKIOverlapPeriod": LDAP.resolve_pKIOverlapPeriod,
-			"msDS-DelegatedMSAState": LDAP.resolve_delegated_msa_state
-		}
+		return _LDAP_FORMATTERS
 
 	def _resolve_protocol(self, tls):
 		"""Resolve protocol name, SSL flag, and port based on current protocol settings and TLS context.
@@ -1033,14 +1197,14 @@ class CONNECTION:
 
 			try:
 				logging.debug("Loading certificate without password")
-				self.key, self.cert = load_pfx(pfx)
+				self.key, self.cert = _lazy('load_pfx')(pfx)
 			except ValueError as e:
 				if "Invalid password or PKCS12 data" in str(e):
 					logging.warning("Certificate requires password. Supply password")
 					from getpass import getpass
 					self.pfx_pass = getpass("Password:").encode()
 					try:
-						self.key, self.cert = load_pfx(pfx, self.pfx_pass)
+						self.key, self.cert = _lazy('load_pfx')(pfx, self.pfx_pass)
 					except Exception as pass_err:
 						logging.error(f"Failed to load certificate: {str(pass_err)}")
 						raise ConnectionSetupError(f"Failed to load certificate: {str(pass_err)}") from pass_err
@@ -1107,6 +1271,10 @@ class CONNECTION:
 			logging.warning('Installed ldap3 does not support TLS channel binding')
 		self.sign_and_seal_active = False
 		self.channel_binding_active = False
+		self._native_gssapi_supported = None
+		self._cached_server_info = None
+		self._cached_schema_info = None
+		self._cached_domain_info = None
 
 	def _is_fresh_session_ready(self):
 		session = getattr(self, '_ldap_session', None)
@@ -1124,7 +1292,7 @@ class CONNECTION:
 	@session_locked
 	def switch_identity(self, domain, username, password='', lmhash='', nthash=''):
 		old_session = self.ldap_session
-		if isinstance(old_session, ADWSConnection) or getattr(self, 'use_adws', False):
+		if _is_adws_connection(old_session) or getattr(self, 'use_adws', False):
 			target = getattr(getattr(old_session, 'server', None), 'host', None) or getattr(self, 'ldap_address', None) or getattr(self, 'dc_ip', None)
 			self.ldap_server, self.ldap_session = self.init_adws_connection(
 				target,
@@ -1256,6 +1424,7 @@ class CONNECTION:
 				new_conn.use_system_ns = getattr(self, 'use_system_ns', False)
 				new_conn.port = getattr(self, 'port', None)
 				new_conn.obfuscation = self.obfuscation
+				new_conn._native_gssapi_supported = getattr(self, '_native_gssapi_supported', None)
 
 				updated_addr = new_conn.update_temp_ldap_address(domain)
 				if not updated_addr:
@@ -1319,7 +1488,7 @@ class CONNECTION:
 	def get_alt_server_info(self, address=None, read_server_info=False):
 		host = address or getattr(self, 'ldap_address', None) or self.args.ldap_address
 		timeout = getattr(self.args, "ldap_timeout", 30)
-		get_info = ldap3.ALL if read_server_info else ldap3.NONE
+		get_info = ldap3.DSA if read_server_info else ldap3.NONE
 		candidates = [(False, 389, None), (True, 636, self._ldaps_tls())]
 		if getattr(self, 'use_ldaps', False) or getattr(self, 'use_gc_ldaps', False):
 			candidates.reverse()
@@ -1457,21 +1626,73 @@ class CONNECTION:
 		
 		return stats
 
+	def _ensure_schema_info(self, server, session):
+		if server is None or session is None:
+			return
+		if not isinstance(server, LDAP3Server) and not _is_adws_server(server):
+			return
+		if not hasattr(server, 'attach_schema_info') or not hasattr(server, '_get_schema_info'):
+			return
+		if getattr(server, '_schema_info', None) is not None:
+			return
+		strategy = getattr(session, 'strategy', None)
+		if getattr(strategy, 'no_real_dsa', False):
+			return
+		info = getattr(server, 'info', None)
+		if info is None:
+			return
+
+		cache_key = _schema_cache_key(info)
+		use_disk_cache = not getattr(getattr(self, 'args', None), 'no_cache', False)
+		cached = _get_cached_schema(cache_key, use_disk=use_disk_cache) if cache_key else None
+		if cached is not None:
+			server.attach_schema_info(cached)
+			_format_dsa_info_with_schema(server, cached)
+			logging.debug(f"[SchemaCache] Attached cached schema for {cache_key}")
+			return
+
+		try:
+			server._get_schema_info(session)
+		except Exception as e:
+			logging.debug(f"[SchemaCache] Schema fetch failed: {e}")
+			return
+
+		schema = getattr(server, 'schema', None)
+		if schema is not None and cache_key:
+			try:
+				valid = schema.is_valid() if hasattr(schema, 'is_valid') else True
+			except Exception:
+				valid = True
+			if valid:
+				_store_cached_schema(cache_key, schema, use_disk=use_disk_cache)
+
 	def get_server_info(self, raw=False):
-		info = getattr(self.ldap_server, 'info', None)
+		server = getattr(self, 'ldap_server', None)
+		info = getattr(server, 'info', None)
 		if info is None:
 			return None
 		if raw:
 			return info
-		return json.loads(info.to_json())
+		cached = getattr(self, '_cached_server_info', None)
+		if cached is not None and cached[0] is server and cached[1] is info:
+			return cached[2]
+		parsed = json.loads(info.to_json())
+		self._cached_server_info = (server, info, parsed)
+		return parsed
 
 	def get_schema_info(self, raw=False):
-		schema = getattr(self.ldap_server, 'schema', None)
+		server = getattr(self, 'ldap_server', None)
+		schema = getattr(server, 'schema', None)
 		if schema is None:
 			return None
 		if raw:
 			return schema
-		return json.loads(schema.to_json())
+		cached = getattr(self, '_cached_schema_info', None)
+		if cached is not None and cached[0] is server and cached[1] is schema:
+			return cached[2]
+		parsed = json.loads(schema.to_json())
+		self._cached_schema_info = (server, schema, parsed)
+		return parsed
 
 	def set_domain(self, domain):
 		self.domain = domain.lower()
@@ -1487,9 +1708,14 @@ class CONNECTION:
 		return auth_domain
 
 	def get_domain(self):
-		info = self.get_server_info(raw=True)
+		server = getattr(self, 'ldap_server', None)
+		info = getattr(server, 'info', None)
 		if info is None:
 			return self.domain.lower() if self.domain else None
+
+		cached = getattr(self, '_cached_domain_info', None)
+		if cached is not None and cached[0] is server and cached[1] is info:
+			return cached[2]
 
 		attrs = getattr(info, 'other', None) or getattr(info, 'raw', None)
 		if not isinstance(attrs, dict):
@@ -1505,28 +1731,35 @@ class CONNECTION:
 				return val.decode('utf-8', errors='replace')
 			return str(val)
 
+		resolved = None
 		ldap_service_name = _first_str('ldapServiceName')
 		if ldap_service_name:
 			service_parts = ldap_service_name.split('@')
 			if len(service_parts) > 1:
 				domain = service_parts[1].lower()
 				if '.' in domain:
-					return domain
+					resolved = domain
 
-		default_naming_context = _first_str('defaultNamingContext')
-		if default_naming_context:
-			domain_parts = []
-			for part in default_naming_context.split(','):
-				if part.strip().upper().startswith('DC='):
-					domain_parts.append(part.strip()[3:])
-			if domain_parts:
-				return '.'.join(domain_parts).lower()
+		if resolved is None:
+			default_naming_context = _first_str('defaultNamingContext')
+			if default_naming_context:
+				domain_parts = []
+				for part in default_naming_context.split(','):
+					if part.strip().upper().startswith('DC='):
+						domain_parts.append(part.strip()[3:])
+				if domain_parts:
+					resolved = '.'.join(domain_parts).lower()
 
-		dns_hostname = _first_str('dnsHostName')
-		if dns_hostname:
-			hostname_parts = dns_hostname.split('.')
-			if len(hostname_parts) > 1:
-				return '.'.join(hostname_parts[1:]).lower()
+		if resolved is None:
+			dns_hostname = _first_str('dnsHostName')
+			if dns_hostname:
+				hostname_parts = dns_hostname.split('.')
+				if len(hostname_parts) > 1:
+					resolved = '.'.join(hostname_parts[1:]).lower()
+
+		if resolved is not None:
+			self._cached_domain_info = (server, info, resolved)
+			return resolved
 
 		return self.domain.lower() if self.domain else None
 
@@ -1863,7 +2096,7 @@ class CONNECTION:
 
 			try:
 				key_file = tempfile.NamedTemporaryFile(delete=False)
-				key_file.write(key_to_pem(self.key))
+				key_file.write(_lazy('key_to_pem')(self.key))
 				key_file.close()
 			except AttributeError as e:
 				logging.error("Not a valid key file")
@@ -1871,7 +2104,7 @@ class CONNECTION:
 
 			try:
 				cert_file = tempfile.NamedTemporaryFile(delete=False)
-				cert_file.write(cert_to_pem(self.cert))
+				cert_file.write(_lazy('cert_to_pem')(self.cert))
 				cert_file.close()
 			except AttributeError as e:
 				logging.error(str(e))
@@ -2030,7 +2263,7 @@ class CONNECTION:
 		ldap_server_kwargs = {
 			"connect_timeout": getattr(self.args, "ldap_timeout", 30),
 			"host": target,
-			"get_info": ldap3.ALL,
+			"get_info": ldap3.DSA,
 			"tls": tls,
 			"formatter": self._get_formatter()
 		}
@@ -2065,6 +2298,7 @@ class CONNECTION:
 			raise ConnectionSetupError(f"ANONYMOUS access not allowed for {self.domain}")
 		else:
 			logging.info("Server allows ANONYMOUS access!")
+			self._ensure_schema_info(self.ldap_server, self.ldap_session)
 			self._set_session_security_state()
 			
 			# check if domain is empty
@@ -2123,6 +2357,15 @@ class CONNECTION:
 			return host2ip(target, nameserver=nameserver, use_system_ns=getattr(self, 'use_system_ns', False), no_prompt=True) or target
 		return target
 
+	def _is_native_gssapi_available(self):
+		cached = getattr(self, '_native_gssapi_supported', None)
+		if cached is not None:
+			return cached
+		if importlib.util.find_spec('gssapi') is None:
+			self._native_gssapi_supported = False
+			return False
+		return True
+
 	def init_ldap_kerberos(self, target, tls=None, domain=None, username=None, password=None, lmhash=None, nthash=None, aesKey=None, kdcHost=None, sign_and_seal=None, channel_binding=None):
 		from impacket.krb5.ccache import CCache
 		from powerview.lib.krb5.kerberosv5 import getKerberosTGT, getKerberosTGS
@@ -2131,7 +2374,7 @@ class CONNECTION:
 		ldap_server_kwargs = {
 			"connect_timeout": getattr(self.args, "ldap_timeout", 30),
 			"host": self._kerberos_transport_address(target),
-			"get_info": ldap3.ALL,
+			"get_info": ldap3.DSA,
 			"use_ssl": True if self.use_gc_ldaps or self.use_ldaps else False,
 			"tls": tls,
 			"port": self.port,
@@ -2153,37 +2396,44 @@ class CONNECTION:
 		if not service_domain or not target.lower().endswith(f'.{service_domain}'):
 			service_domain = kdc_domain or domain
 		ccache = None
-		try:
-			ccache_name = os.getenv('KRB5CCNAME')
-			if not ccache_name:
-				raise Exception("No KRB5CCNAME environment present.")
+		has_in_memory_tickets = bool(
+			self.TGT
+			and domain
+			and username
+			and (self.TGS or not getattr(self, 'no_pass', False))
+		)
+		if not has_in_memory_tickets:
+			try:
+				ccache_name = os.getenv('KRB5CCNAME')
+				if not ccache_name:
+					raise Exception("No KRB5CCNAME environment present.")
 
-			ccache = CCache.loadFile(ccache_name)
-			if ccache is None:
-				raise Exception("No credentials loaded from KRB5CCNAME")
-			if domain is None or domain == '':
-				domain = ccache.principal.realm['data'].decode('utf-8')
-				service_domain = service_domain or domain
-			if username is None or username == '':
-				username = ccache.principal.components[0]['data'].decode('utf-8')
+				ccache = CCache.loadFile(ccache_name)
+				if ccache is None:
+					raise Exception("No credentials loaded from KRB5CCNAME")
+				if domain is None or domain == '':
+					domain = ccache.principal.realm['data'].decode('utf-8')
+					service_domain = service_domain or domain
+				if username is None or username == '':
+					username = ccache.principal.components[0]['data'].decode('utf-8')
 
-			krbtgt_principal = f'krbtgt/{domain.upper()}@{domain.upper()}'
-			ldap_principal = f'ldap/{target.lower()}@{(service_domain or domain).upper()}'
-			krbtgt_creds = ccache.getCredential(krbtgt_principal, anySPN=False)
-			ldap_creds = ccache.getCredential(ldap_principal, anySPN=True)
-			if krbtgt_creds is not None:
-				self.TGT = krbtgt_creds.toTGT()
-				logging.debug(f"Found TGT for {krbtgt_principal} in KRB5CCNAME, using as TGT")
-			if ldap_creds is not None:
-				self.TGS = ldap_creds.toTGS(ldap_principal)
-				logging.debug(f"Found TGS for {ldap_principal} in KRB5CCNAME, using as TGS")
-			if krbtgt_creds is None and ldap_creds is None:
-				logging.debug("No TGT or TGS found in KRB5CCNAME")
-		except FileNotFoundError as e:
-			logging.error(str(e))
-			ccache = None
-		except Exception as e:
-			ccache = None
+				krbtgt_principal = f'krbtgt/{domain.upper()}@{domain.upper()}'
+				ldap_principal = f'ldap/{target.lower()}@{(service_domain or domain).upper()}'
+				krbtgt_creds = ccache.getCredential(krbtgt_principal, anySPN=False)
+				ldap_creds = ccache.getCredential(ldap_principal, anySPN=True)
+				if krbtgt_creds is not None:
+					self.TGT = krbtgt_creds.toTGT()
+					logging.debug(f"Found TGT for {krbtgt_principal} in KRB5CCNAME, using as TGT")
+				if ldap_creds is not None:
+					self.TGS = ldap_creds.toTGS(ldap_principal)
+					logging.debug(f"Found TGS for {ldap_principal} in KRB5CCNAME, using as TGS")
+				if krbtgt_creds is None and ldap_creds is None:
+					logging.debug("No TGT or TGS found in KRB5CCNAME")
+			except FileNotFoundError as e:
+				logging.error(str(e))
+				ccache = None
+			except Exception as e:
+				ccache = None
 
 		if not domain:
 			raise ConnectionSetupError("Domain/realm is required for Kerberos authentication")
@@ -2245,55 +2495,75 @@ class CONNECTION:
 				ccache = CCache()
 				ccache.fromTGS(tgs, oldSessionKey, sessionKey)
 
-		if ccache is None:
+		use_ssl = bool(ldap_server.ssl)
+		channel_binding_disabled = channel_binding is False or (channel_binding is None and not getattr(self, 'channel_binding', True))
+		native_gssapi_available = self._is_native_gssapi_available()
+		use_spnego_direct = (use_ssl and channel_binding_disabled) or not native_gssapi_available
+
+		if ccache is None and not use_spnego_direct:
 			ccache = CCache()
 			if self.TGS and 'oldSessionKey' in self.TGS and 'sessionKey' in self.TGS:
 				ccache.fromTGS(self.TGS['KDC_REP'], self.TGS['oldSessionKey'], self.TGS['sessionKey'])
 			elif self.TGT and 'oldSessionKey' in self.TGT and 'sessionKey' in self.TGT:
 				ccache.fromTGT(self.TGT['KDC_REP'], self.TGT['oldSessionKey'], self.TGT['sessionKey'])
 
-		principal = f'ldap/{target.lower()}@{service_domain.upper()}'
-		creds = ccache.getCredential(principal, anySPN=False)
-		if creds:
-			creds_server_lower = creds['server'].prettyPrint().lower().decode('utf-8')
-			creds_server = creds['server'].prettyPrint().decode('utf-8')
-			if creds_server_lower.split('@')[0] != creds_server.split('@')[0]:
-				logging.debug('SPN not in lowercase, patching SPN')
-				new_creds = self.patch_spn(creds, principal)
-				self.TGS = new_creds.toTGS(principal)
-				ccache.credentials.append(new_creds)
-			else:
-				logging.debug('SPN is good, no patching needed')
-		else:
-			logging.debug('TGS not found in KRB5CCNAME, looking for '
-					'TGS with alternative SPN')
-			creds = ccache.getCredential(principal, anySPN=True)
+		if ccache is not None:
+			principal = f'ldap/{target.lower()}@{service_domain.upper()}'
+			creds = ccache.getCredential(principal, anySPN=False)
 			if creds:
-				logging.debug('Alternative TGS found, patching SPN')
-				new_creds = self.patch_spn(creds, principal)
-				self.TGS = new_creds.toTGS(principal)
-				ccache.credentials.append(new_creds)
+				creds_server_lower = creds['server'].prettyPrint().lower().decode('utf-8')
+				creds_server = creds['server'].prettyPrint().decode('utf-8')
+				if creds_server_lower.split('@')[0] != creds_server.split('@')[0]:
+					logging.debug('SPN not in lowercase, patching SPN')
+					new_creds = self.patch_spn(creds, principal)
+					self.TGS = new_creds.toTGS(principal)
+					ccache.credentials.append(new_creds)
+				else:
+					logging.debug('SPN is good, no patching needed')
+			else:
+				logging.debug('TGS not found in KRB5CCNAME, looking for '
+						'TGS with alternative SPN')
+				creds = ccache.getCredential(principal, anySPN=True)
+				if creds:
+					logging.debug('Alternative TGS found, patching SPN')
+					new_creds = self.patch_spn(creds, principal)
+					self.TGS = new_creds.toTGS(principal)
+					ccache.credentials.append(new_creds)
+
+		logging.debug(f'LDAP binding parameters: server = {target} / user = {username} '
+			   '/ Kerberos auth')
+
+		ldap_connection_kwargs = {
+			"receive_timeout": getattr(self.args, "ldap_timeout", 30),
+			"server": ldap_server,
+			"user": f"{username}@{domain.upper()}",
+			"raise_exceptions": True,
+			"authentication": ldap3.SASL,
+			"sasl_mechanism": ldap3.KERBEROS,
+			"sasl_credentials": (target,),
+		}
+		ldap_connection_kwargs.update(self._security_kwargs(use_ssl, ldap3.SASL, ldap3.KERBEROS, sign_and_seal=sign_and_seal, channel_binding=channel_binding))
+
+		if use_spnego_direct:
+			try:
+				ldap_connection = self._new_ldap3_connection(**ldap_connection_kwargs)
+			except ldap3.core.exceptions.LDAPInvalidValueError as e:
+				raise ConnectionSetupError(str(e))
+			fallback_args = (ldap_connection, target, username, password, domain, lmhash, nthash, aesKey, kdcHost, use_ssl, channel_binding)
+			if use_ssl and channel_binding_disabled:
+				logging.debug("Channel binding disabled, using the SPNEGO Kerberos bind")
+			else:
+				logging.debug("Native GSSAPI unavailable or previously failed, using the SPNEGO Kerberos bind")
+			channel_bound = self._kerberos_spnego_fallback(*fallback_args)
+			self._ensure_schema_info(ldap_server, ldap_connection)
+			self._set_session_security_state(ldap_connection, channel_binding=channel_bound)
+			return ldap_server, ldap_connection
 
 		with tempfile.NamedTemporaryFile(delete=False) as temp_ccache:
 			temp_ccache_path = temp_ccache.name
 		try:
 			ccache.saveFile(temp_ccache_path)
-			cred_store = {'ccache': f'FILE:{temp_ccache_path}'}
-			logging.debug(f'LDAP binding parameters: server = {target} / user = {username} '
-				   '/ Kerberos auth')
-
-			ldap_connection_kwargs = {
-				"receive_timeout": getattr(self.args, "ldap_timeout", 30),
-				"server": ldap_server,
-				"user": f"{username}@{domain.upper()}",
-				"raise_exceptions": True,
-				"authentication": ldap3.SASL,
-				"sasl_mechanism": ldap3.KERBEROS,
-				"sasl_credentials": (target,),
-				"cred_store": cred_store
-			}
-			use_ssl = bool(ldap_server.ssl)
-			ldap_connection_kwargs.update(self._security_kwargs(use_ssl, ldap3.SASL, ldap3.KERBEROS, sign_and_seal=sign_and_seal, channel_binding=channel_binding))
+			ldap_connection_kwargs["cred_store"] = {'ccache': f'FILE:{temp_ccache_path}'}
 
 			logging.debug('Connecting to LDAP with parameters:')
 			for k, v in ldap_connection_kwargs.items():
@@ -2304,16 +2574,10 @@ class CONNECTION:
 				raise ConnectionSetupError(str(e))
 
 			fallback_args = (ldap_connection, target, username, password, domain, lmhash, nthash, aesKey, kdcHost, use_ssl, channel_binding)
-			channel_binding_disabled = channel_binding is False or (channel_binding is None and not getattr(self, 'channel_binding', True))
-			if use_ssl and channel_binding_disabled:
-				# ldap3 always binds GSSAPI to the TLS channel, so use the SPNEGO bind to honour --no-channel-binding
-				logging.debug("Channel binding disabled, using the SPNEGO Kerberos bind")
-				channel_bound = self._kerberos_spnego_fallback(*fallback_args)
-				self._set_session_security_state(ldap_connection, channel_binding=channel_bound)
-				return ldap_server, ldap_connection
 			try:
 				ldap_connection.bind()
 				channel_bound = use_ssl
+				self._native_gssapi_supported = True
 			except ldap3.core.exceptions.LDAPSocketOpenError as e:
 				try:
 					ldap_connection.unbind()
@@ -2335,10 +2599,13 @@ class CONNECTION:
 				
 				logging.warning("Falling back to the SPNEGO Kerberos bind")
 				channel_bound = self._kerberos_spnego_fallback(*fallback_args)
+				self._native_gssapi_supported = False
 			except Exception as e:
 				logging.warning(f"Kerberos native GSSAPI bind failed ({e}). Falling back to the SPNEGO Kerberos bind")
 				channel_bound = self._kerberos_spnego_fallback(*fallback_args)
+				self._native_gssapi_supported = False
 
+			self._ensure_schema_info(ldap_server, ldap_connection)
 			self._set_session_security_state(ldap_connection, channel_binding=channel_bound)
 			return ldap_server, ldap_connection
 		finally:
@@ -2354,7 +2621,7 @@ class CONNECTION:
 			return login(send_channel_binding)
 		except ldap3.core.exceptions.LDAPStrongerAuthRequiredResult:
 			raise ConnectionSetupError(self._signing_required_error(ldap3.SASL))
-		except GSSError as e:
+		except _lazy('GSSError') as e:
 			raise ConnectionSetupError(f"Kerberos sign and seal setup failed: {e}")
 		except ldap3.core.exceptions.LDAPInvalidCredentialsResult as e:
 			if CHANNEL_BINDING_ERROR not in str(e):
@@ -2489,8 +2756,8 @@ class CONNECTION:
 		if seal:
 			sasl_creds = response[0].get('saslCreds')
 			if not sasl_creds:
-				raise GSSError('Server did not return a Kerberos AP-REP token')
-			context = accept_ap_rep(SPNEGO_NegTokenResp(sasl_creds)['ResponseToken'], cipher, session_key, authenticator_time)
+				raise _lazy('GSSError')('Server did not return a Kerberos AP-REP token')
+			context = _lazy('accept_ap_rep')(SPNEGO_NegTokenResp(sasl_creds)['ResponseToken'], cipher, session_key, authenticator_time)
 			install_ldap_protection(connection, context, LDAP_SASL_BUFFER_SIZE)
 		else:
 			connection.session_security = None
@@ -2503,7 +2770,7 @@ class CONNECTION:
 		ldap_server_kwargs = {
 			"connect_timeout": getattr(self.args, "ldap_timeout", 30),
 			"host": target,
-			"get_info": ldap3.ALL,
+			"get_info": ldap3.DSA,
 			"use_ssl": True if self.use_gc_ldaps or self.use_ldaps else False,
 			"tls": tls,
 			"port": self.port,
@@ -2591,18 +2858,21 @@ class CONNECTION:
 				pass
 			raise ConnectionSetupError(f"Authentication error: {ldap_session.result}")
 
+		self._ensure_schema_info(ldap_server, ldap_session)
 		self._set_session_security_state(ldap_session)
 		return ldap_server, ldap_session
 
 	def init_adws_connection(self, target, domain=None, username=None, password=None, lmhash=None, nthash=None, aesKey='', kdcHost=None, use_kerberos=False, no_pass=False):
 		self.proto = "ADWS"
+		adws_mod = _lazy('adws')
 
 		adws_server_kwargs = {
 			"host": target,
 			"port": getattr(self, "port", None) or 9389,
+			"get_info": ldap3.DSA,
 			"formatter": self._get_formatter()
 		}
-		adws_server = adws.Server(**adws_server_kwargs)
+		adws_server = adws_mod.Server(**adws_server_kwargs)
 
 		adws_connection_kwargs = {
 			"user": username,
@@ -2619,12 +2889,13 @@ class CONNECTION:
 			"connect_address": self._kerberos_transport_address(target) if use_kerberos else target,
 		}
 		try:
-			adws_connection = adws.Connection(adws_server, **adws_connection_kwargs)
+			adws_connection = adws_mod.Connection(adws_server, **adws_connection_kwargs)
 			apply_obfuscation(adws_connection, self.obfuscation)
 			# Pass cached TGT to avoid re-requesting from KDC
 			if use_kerberos and self.TGT:
 				adws_connection._cached_tgt = self.TGT
 			adws_server, adws_session = adws_connection.connect(get_info=True)
+			self._ensure_schema_info(adws_server, adws_session)
 			# Cache TGT back for reuse by other protocols
 			if use_kerberos and self.TGT is None and adws_connection._cached_tgt:
 				self.TGT = adws_connection._cached_tgt
@@ -2642,7 +2913,7 @@ class CONNECTION:
 		ldap_server_kwargs = {
 			"connect_timeout": getattr(self.args, "ldap_timeout", 30),
 			"host": target,
-			"get_info": ldap3.ALL,
+			"get_info": ldap3.DSA,
 			"allowed_referral_hosts": [('*', True)],
 			"mode": ldap3.IP_V4_PREFERRED,
 			"tls": tls,
@@ -2769,6 +3040,7 @@ class CONNECTION:
 		else:
 			logging.debug("Bind SUCCESS!")
 
+		self._ensure_schema_info(ldap_server, ldap_session)
 		self._set_session_security_state(ldap_session, channel_binding="channel_binding" in security)
 		return ldap_server, ldap_session
 
@@ -2869,12 +3141,14 @@ class CONNECTION:
 					remote_host = resolved
 
 		ports = [445, 139]
+		smb_cls = _lazy('SMBConnection')
+		session_err_cls = _lazy('SessionError')
 		
 		for port in ports:
 			conn = None
 			try:
 				logging.debug(f"[SMB] Attempting connection to {host} ({remote_host}):{port}")
-				conn = SMBConnection(host, remote_host, myName='localhost', sess_port=port, timeout=timeout)
+				conn = smb_cls(host, remote_host, myName='localhost', sess_port=port, timeout=timeout)
 
 				if useKerberos:
 					self._handle_kerberos_smb_auth(
@@ -2901,7 +3175,7 @@ class CONNECTION:
 					except Exception: pass
 				logging.debug(f"[SMB] Connection failed to {host}:{port}: {str(e)}")
 				raise
-			except (SessionError, AssertionError) as e:
+			except (session_err_cls, AssertionError) as e:
 				if conn:
 					try: conn.close()
 					except Exception: pass
@@ -2966,17 +3240,17 @@ class CONNECTION:
 	@staticmethod
 	def get_dynamic_endpoint(interface, target, port=135, timeout=10):
 		if not isinstance(interface, bytes) and isinstance(interface, str):
-			interface = uuidtup_to_bin((interface, "0.0"))
+			interface = _lazy('uuidtup_to_bin')((interface, "0.0"))
 
 		string_binding = rf"ncacn_ip_tcp:{target}[{port}]"
 		logging.debug(f"[Connections:get_dynamic_endpoint] Connecting to {string_binding}")
-		rpctransport = transport.DCERPCTransportFactory(string_binding)
+		rpctransport = _lazy('transport').DCERPCTransportFactory(string_binding)
 		rpctransport.set_connect_timeout(timeout)
 		dce = rpctransport.get_dce_rpc()
 		dce.connect()
 		logging.debug(f"[Connections:get_dynamic_endpoint] Connected to {string_binding}")
 		try:
-			return epm.hept_map(target, interface, protocol="ncacn_ip_tcp", dce=dce)
+			return _lazy('epm').hept_map(target, interface, protocol="ncacn_ip_tcp", dce=dce)
 		finally:
 			try:
 				dce.disconnect()
@@ -3040,7 +3314,7 @@ class CONNECTION:
 		logging.debug(f"[RPCTransport] Using credentials: {username}, **********, {domain}, {lmhash}, {nthash}")
 
 		if not stringBindings:
-			stringBindings = self.get_dynamic_endpoint(samr.MSRPC_UUID_SAMR, host, timeout=timeout)
+			stringBindings = self.get_dynamic_endpoint(_lazy('samr').MSRPC_UUID_SAMR, host, timeout=timeout)
 
 		is_named_pipe = isinstance(stringBindings, str) and stringBindings.lower().startswith('ncacn_np:')
 		last_pooled_smb = None
@@ -3049,7 +3323,7 @@ class CONNECTION:
 			nonlocal last_pooled_smb
 			last_pooled_smb = None
 			logging.debug(f"[RPCTransport] Connecting to {stringBindings}")
-			rpctransport = transport.DCERPCTransportFactory(stringBindings)
+			rpctransport = _lazy('transport').DCERPCTransportFactory(stringBindings)
 			if port is not None:
 				rpctransport.set_dport(port)
 			if hasattr(rpctransport, 'set_connect_timeout'):
@@ -3119,13 +3393,13 @@ class CONNECTION:
 			dce = rpctransport.get_dce_rpc()
 			if auth:
 				if use_kerberos:
-					dce.set_auth_type(RPC_C_AUTHN_GSS_NEGOTIATE)
+					dce.set_auth_type(_lazy('RPC_C_AUTHN_GSS_NEGOTIATE'))
 				if authn_level is not None:
 					dce.set_auth_level(authn_level)
 				elif set_authn:
 					if not use_kerberos:
-						dce.set_auth_type(RPC_C_AUTHN_WINNT)
-					dce.set_auth_level(RPC_C_AUTHN_LEVEL_PKT_PRIVACY)
+						dce.set_auth_type(_lazy('RPC_C_AUTHN_WINNT'))
+					dce.set_auth_level(_lazy('RPC_C_AUTHN_LEVEL_PKT_PRIVACY'))
 			elif authn_level is not None:
 				dce.set_auth_level(authn_level)
 
@@ -3158,7 +3432,7 @@ class CONNECTION:
 			if raise_exceptions:
 				raise e
 			return None
-		except SessionError as e:
+		except _lazy('SessionError') as e:
 			logging.debug(f"[RPCTransport:SessionError] {str(e)}")
 			if raise_exceptions:
 				raise e
@@ -3185,7 +3459,11 @@ class CONNECTION:
 		use_kerberos = do_kerberos if do_kerberos is not None else getattr(self, 'use_kerberos', False)
 		explicit_creds = any(v is not None for v in (username, password, lmhash, nthash, aesKey))
 		eff_domain = domain if domain is not None else self._bind_domain()
-		dcom = DCOMConnection(
+		dcom_cls = _lazy('DCOMConnection')
+		wmi_mod = _lazy('wmi')
+		null_val = _lazy('NULL')
+		dcerpc_err_cls = _lazy('DCERPCSessionError')
+		dcom = dcom_cls(
 				target,
 				username if username is not None else self.username,
 				password if password is not None else ('' if explicit_creds else self.password),
@@ -3200,9 +3478,9 @@ class CONNECTION:
 			)
 		wmi_conn = None
 		try:
-			iInterface = dcom.CoCreateInstanceEx(wmi.CLSID_WbemLevel1Login, wmi.IID_IWbemLevel1Login)
-			iWbemLevel1Login = wmi.IWbemLevel1Login(iInterface)
-			wmi_conn = iWbemLevel1Login.NTLMLogin(namespace, NULL, NULL)
+			iInterface = dcom.CoCreateInstanceEx(wmi_mod.CLSID_WbemLevel1Login, wmi_mod.IID_IWbemLevel1Login)
+			iWbemLevel1Login = wmi_mod.IWbemLevel1Login(iInterface)
+			wmi_conn = iWbemLevel1Login.NTLMLogin(namespace, null_val, null_val)
 			iWbemLevel1Login.RemRelease()
 			wmi_lock = getattr(self, '_wmi_lock', None)
 			if wmi_lock is not None:
@@ -3214,7 +3492,7 @@ class CONNECTION:
 				self.dcom = dcom
 				self.wmi_conn = wmi_conn
 			return dcom, wmi_conn
-		except DCERPCSessionError as e:
+		except dcerpc_err_cls as e:
 			if hasattr(e, 'error_code') and e.error_code == 0x80041003:
 				logging.debug(f"[init_wmi_session] Access denied (0x80041003): {e}")
 				self._close_wmi_pair(dcom, wmi_conn)

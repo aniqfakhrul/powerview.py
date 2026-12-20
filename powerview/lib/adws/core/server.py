@@ -99,6 +99,10 @@ class Server(object):
                     for attribute in self._dsa_info.other:
                         self._dsa_info.other[attribute] = format_attribute_values(self._schema_info, attribute, self._dsa_info.raw[attribute], self.custom_formatter)
 
+    def attach_schema_info(self, dsa_schema=None):
+        if isinstance(dsa_schema, SchemaInfo):
+            self._schema_info = dsa_schema
+
     @property
     def info(self):
         return self._dsa_info
