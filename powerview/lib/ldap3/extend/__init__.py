@@ -108,9 +108,10 @@ class CustomStandardExtendedOperations(StandardExtendedOperations):
 			original_formatter = self.server.custom_formatter
 			self.server.custom_formatter = None
 
+		host = getattr(self.server, 'host', '') or ''
 		try:
 			if not skip_cache_read:
-				cached = self.cache.lookup(search_base, search_filter, search_scope, attributes, host=self.server.host, raw=raw, cache_context=cache_context, generation=generation)
+				cached = self.cache.lookup(search_base, search_filter, search_scope, attributes, host=host, raw=raw, cache_context=cache_context, generation=generation)
 				if cached is not None:
 					logging.debug("[CustomStandardExtendedOperations] Returning cached results for query")
 					age, cached_results = cached
@@ -194,11 +195,7 @@ class CustomStandardExtendedOperations(StandardExtendedOperations):
 				filtered_results.append(entry)
 
 			if not self.no_cache:
-				for entry in filtered_results:
-					if 'attributes' in entry and 'from_cache' in entry['attributes']:
-						del entry['attributes']['from_cache']
-
-				self.cache.put(search_base, search_filter, search_scope, attributes, host=self.server.host, results=filtered_results, raw=raw, cache_context=cache_context, generation=generation)
+				self.cache.put(search_base, search_filter, search_scope, attributes, host=host, results=filtered_results, raw=raw, cache_context=cache_context, generation=generation)
 
 			if not no_vuln_check:
 				for entry in filtered_results:

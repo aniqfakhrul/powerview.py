@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.serialization import (
 
 def load_pfx(
     pfx: bytes, password: bytes = None
-) -> Tuple[rsa.RSAPrivateKey, x509.Certificate, None]:
+) -> Tuple[rsa.RSAPrivateKey, x509.Certificate]:
     return pkcs12.load_key_and_certificates(pfx, password)[:-1]
 
 def key_to_pem(key: rsa.RSAPrivateKey) -> bytes:

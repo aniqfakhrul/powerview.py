@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 from powerview.utils.session import session_lock, session_locked
-from impacket.dcerpc.v5 import srvs, wkst, scmr, rrp, rprn
+from binascii import unhexlify
+from impacket.dcerpc.v5 import srvs, wkst, scmr, rprn, samr
+from impacket.krb5 import constants
+from impacket.krb5.types import Principal
+from impacket.krb5.kerberosv5 import getKerberosTGT
 from powerview.lib.dfsnm import NetrDfsRemoveStdRoot, MSRPC_UUID_DFSNM
 from impacket.dcerpc.v5.ndr import NULL
 from impacket.crypto import encryptSecret
@@ -18,11 +22,9 @@ from powerview.modules.gpo import GPO
 from powerview.modules.exchange import ExchangeEnum
 from powerview.modules.shadowcred import ShadowCredential
 from powerview.utils.helpers import *
-from powerview.utils.connections import CONNECTION
 from powerview.utils.query_cache import QueryCache
 from powerview.utils.accesscontrol import AccessControl
 from powerview.modules.ldapattack import (
-	LDAPAttack,
 	ACLEnum,
 	ADUser,
 	ObjectOwner,
@@ -56,17 +58,16 @@ from powerview.lib.resolver import (
 	LDAP
 )
 from powerview.lib.ldap3.extend import CustomExtendedOperationsRoot
-from powerview.web.api.server import APIServer
 from powerview.lib.tsts import TSHandler
 
 import chardet
 from io import BytesIO
 
 import ldap3
-from ldap3.utils.dn import safe_rdn
+from ldap3.utils.dn import escape_rdn, safe_rdn
 from ldap3 import ALL_ATTRIBUTES
 from ldap3.protocol.microsoft import security_descriptor_control, show_deleted_control, extended_dn_control
-from ldap3.extend.microsoft import addMembersToGroups, modifyPassword, removeMembersFromGroups
+from ldap3.extend.microsoft import modifyPassword
 from ldap3.utils.conv import escape_filter_chars
 import re
 import inspect
@@ -107,6 +108,15 @@ class PowerView:
 	def ldap_session(self, session):
 		self._ldap_session = session
 
+	@property
+	def configuration_dn(self):
+		value = getattr(self, '_configuration_dn', None)
+		return value if value else f"CN=Configuration,{self.root_dn}"
+
+	@configuration_dn.setter
+	def configuration_dn(self, value):
+		self._configuration_dn = value
+
 	def __init__(self, conn, args, target_server=None, target_domain=None, log_handler=None):
 		self.conn = conn
 		self.args = args
@@ -138,6 +148,7 @@ class PowerView:
 		self.use_kerberos = self.conn.use_kerberos or args.use_kerberos
 		self.target_server = target_server
 
+		self.is_admin = False
 		if not target_domain and not args.no_admin_check:
 			self.is_admin = self._check_admin_status()
 
@@ -277,31 +288,6 @@ class PowerView:
 		"""Get connection for specified domain"""
 		return self.conn.get_domain_connection(domain)
 
-	def add_primary_domain_to_pool(self):
-		"""
-		Initialize and add the primary domain connection to the connection pool.
-		
-		This should be called after PowerView initialization to ensure the primary
-		domain connection is properly stored in the pool for reuse.
-		"""
-		try:
-			primary_domain = self.conn.get_domain()
-			
-			if not self.conn.is_connection_alive():
-				logging.warning(f"Primary domain connection for {primary_domain} is not alive, cannot add to pool")
-				return False
-			
-			self.conn._connection_pool.add_connection(self.conn, primary_domain)
-			logging.debug(f"Added primary domain connection for {primary_domain} to pool")
-			return True
-			
-		except Exception as e:
-			logging.error(f"Failed to initialize primary domain in pool: {str(e)}")
-			if hasattr(self.args, 'stack_trace') and self.args.stack_trace:
-				import traceback
-				logging.debug(traceback.format_exc())
-			return False
-
 	def get_object_across_domains(self, identity=None, properties=None, target_domain=None):
 		objects = []
 		for domain in self.get_domaintrust(
@@ -388,18 +374,13 @@ class PowerView:
 		Returns:
 			String: The domain SID.
 		"""
-		return self.get_domainobject(properties=['objectSid'])[0]['attributes']['objectSid']
-
-	def get_target_domain(self):
-		"""
-		Returns the current target domain if operating in cross-domain mode.
-		
-		Returns:
-			String: The target domain name or None if operating in the primary domain.
-		"""
-		if self.domain != self.conn.get_domain():
-			return self.domain
-		return None
+		entries = self.get_domainobject(
+			properties=['objectSid'],
+			searchbase=self.root_dn,
+			search_scope=ldap3.BASE,
+			no_vuln_check=True,
+		)
+		return entries[0]['attributes']['objectSid']
 
 	def get_admin_status(self):
 		return self.is_admin
@@ -413,7 +394,7 @@ class PowerView:
 		host = host_inp
 		if not is_ipaddress(host):
 			if server and server.casefold() != self.domain.casefold():
-				if not host.endswith(server):
+				if host.casefold() != server.casefold() and not host.casefold().endswith(f".{server.casefold()}"):
 					host = f"{host}.{server}"
 			else:
 				if not is_valid_fqdn(host):
@@ -465,8 +446,9 @@ class PowerView:
 				if not hasattr(domain_conn, 'ldap_session') or not domain_conn.ldap_session:
 					raise ConnectionError(f"Connection to domain {domain} doesn't have an initialized LDAP session")
 				
-				pv = PowerView(domain_conn, self.args, target_domain=domain)
+				pv = PowerView(domain_conn, self.args, target_domain=domain, log_handler=self.log_handler)
 				pv._parent_powerview = self  # Back-reference for foreign member resolution
+				pv.plugin_registry = self.plugin_registry
 
 				if pv.ldap_session.closed:
 					raise ConnectionError(f"Created PowerView for {domain} but connection is not alive")
@@ -570,7 +552,7 @@ class PowerView:
 			sids = []
 			for attr in ("tokenGroups", "tokenGroupsGlobalAndUniversal", "tokenGroupsNoGCAcceptable"):
 				try:
-					entries = self.ldap_session.extend.standard.paged_search(user_dn, "(1.2.840.113556.1.4.2=*)", attributes=[attr], search_scope=ldap3.BASE)
+					entries = self.ldap_session.extend.standard.paged_search(user_dn, "(1.2.840.113556.1.4.2=*)", attributes=[attr], search_scope=ldap3.BASE, no_vuln_check=True)
 					if not entries:
 						continue
 					values = entries[0].get("attributes", {}).get(attr)
@@ -587,6 +569,8 @@ class PowerView:
 							sids.append(values)
 						else:
 							sids.append(LDAP.bin_to_sid(bytes(values)))
+					if sids:
+						break
 				except Exception:
 					continue
 			for sid in sids:
@@ -596,7 +580,13 @@ class PowerView:
 			if self.is_domainadmin:
 				logging.info(f"User {username} is a Domain Admin")
 			else:
-				self.is_admincount = bool(attrs.get("adminCount", 0))
+				raw_admin_count = attrs.get("adminCount", 0)
+				if isinstance(raw_admin_count, list):
+					raw_admin_count = raw_admin_count[0] if raw_admin_count else 0
+				try:
+					self.is_admincount = int(raw_admin_count or 0) != 0
+				except (TypeError, ValueError):
+					self.is_admincount = False
 				if self.is_admincount:
 					logging.info(f"User {username} has adminCount attribute set to 1. Might be admin somewhere somehow :)")
 		except Exception:
@@ -611,7 +601,7 @@ class PowerView:
 		return QueryCache.invalidate_all()
 
 
-	def get_domainuser(self, args=None, properties=[], identity=None, searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
+	def get_domainuser(self, args=None, properties=None, identity=None, searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
 		def_prop = [
 			'objectClass', 'servicePrincipalName', 'objectCategory', 'objectGUID', 'primaryGroupID', 'userAccountControl',
 			'sAMAccountType', 'adminCount', 'cn', 'name', 'sAMAccountName', 'distinguishedName', 'mail',
@@ -662,7 +652,7 @@ class PowerView:
 				ldap_filter += '(lockoutTime>=1)'
 			if hasattr(args, 'allowdelegation') and args.allowdelegation:
 				logging.debug('[Get-DomainUser] Searching for users who can be delegated')
-				ldap_filter += f'(!(userAccountControl:1.2.840.113556.1.4.803:=1048574))'
+				ldap_filter += f'(!(userAccountControl:1.2.840.113556.1.4.803:=1048576))'
 			if hasattr(args, 'disallowdelegation') and args.disallowdelegation:	
 				logging.debug('[Get-DomainUser] Searching for users who are sensitive and not trusted for delegation')
 				ldap_filter += f'(userAccountControl:1.2.840.113556.1.4.803:=1048576)'
@@ -673,6 +663,7 @@ class PowerView:
 			if hasattr(args, 'rbcd') and args.rbcd:
 				logging.debug('[Get-DomainUser] Searching for users that are configured to allow resource-based constrained delegation')
 				ldap_filter += f'(msds-allowedtoactonbehalfofotheridentity=*)'
+				properties.add('msDS-AllowedToActOnBehalfOfOtherIdentity')
 			if hasattr(args, 'shadowcred') and args.shadowcred:
 				logging.debug("[Get-DomainUser] Searching for users that are configured to have msDS-KeyCredentialLink attribute set")
 				ldap_filter += f'(msDS-KeyCredentialLink=*)'
@@ -701,10 +692,10 @@ class PowerView:
 						logging.error(f"[Get-DomainUser] Group {memberdn} not found")
 						return
 					memberdn = group[0].get("attributes").get("distinguishedName")
-				ldap_filter += f'(memberOf={memberdn})'
+				ldap_filter += f'(memberOf={escape_filter_chars(memberdn)})'
 			if hasattr(args, 'department') and args.department:
 				logging.debug("[Get-DomainUser] Searching for user accounts that are members of a department")
-				ldap_filter += f'(department={args.department})'
+				ldap_filter += f'(department={escape_filter_chars_except_asterisk(args.department)})'
 			if hasattr(args, 'ldapfilter') and args.ldapfilter:
 				logging.debug(f'[Get-DomainUser] Using additional LDAP filter: {args.ldapfilter}')
 				ldap_filter += f'{args.ldapfilter}'
@@ -767,7 +758,7 @@ class PowerView:
 			computer_name = self.get_server_dns()
 
 		if is_ipaddress(computer_name) and self.use_kerberos:
-			logging.error("[Get-NetLoggedOn] Use FQDN when using kerberos")
+			logging.error("[Get-LocalUser] Use FQDN when using kerberos")
 			return
 
 		samrobj = SamrObject(
@@ -776,46 +767,57 @@ class PowerView:
 		)
 
 		dce = samrobj.connect(computer_name)
-		samrh = samrobj.open_handle(dce)
-
-		rids = list()
-		if identity:
-			rid = samrobj.get_object_rid(dce, samrh, identity)
-			if rid is None:
-				return
-			rids.append(rid)
-		else:
-			users = samrobj.get_all_local_users(dce, samrh)
-			rids = [user['RelativeId'] for user in users]
-
-		if not rids:
-			logging.error("No RIDs found. Skipping...")
-			return
-
-		logging.debug("[Get-LocalAccount] Found RIDs {}".format(rids))
-
-
-		for rid in rids:
+		samrh = None
+		try:
 			samrh = samrobj.open_handle(dce)
-			user_info = samrobj.get_local_user(dce, samrh, rid)
-			entries.append({'attributes': {
-				'userName': user_info['UserName'],
-				'userRID': rid,
-				'fullName': user_info['FullName'],
-				'homeDirectory': user_info['HomeDirectory'],
-				'allowedWorkstation': user_info['WorkStations'] or 'All',
-				'comment': user_info['AdminComment'],
-				'accountActive': user_info['UserAccountControl'] & samr.USER_ACCOUNT_DISABLED != samr.USER_ACCOUNT_DISABLED,
-				'passwordLastSet': get_time_string(user_info['PasswordLastSet']),
-				'passwordExpires': get_time_string(user_info['PasswordMustChange']),
-				'lastLogon': get_time_string(user_info['LastLogon']),
-				'logonCount': user_info['LogonCount'],
-				'localGroupMemberships': user_info['LocalGroups'],
-				'globalGroupMemberships': user_info['GlobalGroups'],
-			}})
-		return entries
 
-	def get_domaincontroller(self, args=None, properties=[], identity=None, searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
+			rids = list()
+			if identity:
+				rid = samrobj.get_object_rid(dce, samrh, identity)
+				if rid is None:
+					return
+				rids.append(rid)
+			else:
+				users = samrobj.get_all_local_users(dce, samrh)
+				rids = [user['RelativeId'] for user in users]
+
+			if not rids:
+				logging.error("[Get-LocalUser] No RIDs found. Skipping...")
+				return
+
+			logging.debug("[Get-LocalUser] Found RIDs {}".format(rids))
+
+			for rid in rids:
+				user_info = samrobj.get_local_user(dce, samrh, rid)
+				entries.append({'attributes': {
+					'userName': user_info['UserName'],
+					'userRID': rid,
+					'fullName': user_info['FullName'],
+					'homeDirectory': user_info['HomeDirectory'],
+					'allowedWorkstation': user_info['WorkStations'] or 'All',
+					'comment': user_info['AdminComment'],
+					'accountActive': user_info['UserAccountControl'] & samr.USER_ACCOUNT_DISABLED != samr.USER_ACCOUNT_DISABLED,
+					'passwordLastSet': get_time_string(user_info['PasswordLastSet']),
+					'passwordExpires': get_time_string(user_info['PasswordMustChange']),
+					'lastLogon': get_time_string(user_info['LastLogon']),
+					'logonCount': user_info['LogonCount'],
+					'localGroupMemberships': user_info['LocalGroups'],
+					'globalGroupMemberships': user_info['GlobalGroups'],
+				}})
+			return entries
+		finally:
+			if samrh is not None:
+				try:
+					samr.hSamrCloseHandle(dce, samrh)
+				except Exception:
+					pass
+			if dce is not None:
+				try:
+					dce.disconnect()
+				except Exception:
+					pass
+
+	def get_domaincontroller(self, args=None, properties=None, identity=None, searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
 		def_prop = [
 			'cn',
 			'distinguishedName',
@@ -898,12 +900,12 @@ class PowerView:
 
 		return entries
 
-	def get_domainobject(self, args=None, properties=[], identity=None, identity_filter=None, ldap_filter=None, searchbase=None, sd_flag=None, include_deleted=False, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False, size_limit=0):
+	def get_domainobject(self, args=None, properties=None, identity=None, identity_filter=None, ldap_filter=None, searchbase=None, sd_flag=None, include_deleted=False, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False, size_limit=0):
 		def_prop = [
 			ldap3.ALL_ATTRIBUTES
 		]
 		properties = args.properties if hasattr(args, 'properties') and args.properties else properties
-		include_deleted = args.include_deleted if hasattr(args, 'include_deleted') and args.include_deleted else include_deleted
+		include_deleted = (args.include_deleted if hasattr(args, 'include_deleted') and args.include_deleted else include_deleted) or bool(getattr(args, 'deleted', False))
 		properties = set(properties or def_prop)
 		no_cache = args.no_cache if hasattr(args, 'no_cache') and args.no_cache else no_cache
 		no_vuln_check = args.no_vuln_check if hasattr(args, 'no_vuln_check') and args.no_vuln_check else no_vuln_check
@@ -935,7 +937,7 @@ class PowerView:
 		if args:
 			if hasattr(args, 'ldapfilter') and args.ldapfilter:
 				logging.debug(f'[Get-DomainObject] Using additional LDAP filter from args: {args.ldapfilter}')
-				ldap_filter = f"{args.ldapfilter}"
+				ldap_filter += f"{args.ldapfilter}"
 			
 			if hasattr(args, 'deleted') and args.deleted:
 				logging.debug(f'[Get-DomainObject] Using deleted flag from args: {args.deleted}')
@@ -960,8 +962,8 @@ class PowerView:
 		return entries
 
 	def restore_domainobject(self, identity=None, new_name=None, targetpath=None, args=None):
-		new_name = args.new_name if hasattr(args, 'new_name') and args.new_name else None
-		targetpath = args.targetpath if hasattr(args, 'targetpath') and args.targetpath else None
+		new_name = args.new_name if hasattr(args, 'new_name') and args.new_name else new_name
+		targetpath = args.targetpath if hasattr(args, 'targetpath') and args.targetpath else targetpath
 		identity_values = self._resolve_identity_values(identity, args)
 		if len(identity_values) > 1:
 			results = []
@@ -991,6 +993,9 @@ class PowerView:
 		entry_name = entry_attributes.get('name')
 		entry_rdn = entry_attributes.get('msDS-LastKnownRDN')
 		entry_last_parent = entry_attributes.get('lastKnownParent')
+		entry_classes = entry_attributes.get('objectClass') or []
+		if isinstance(entry_classes, str):
+			entry_classes = [entry_classes]
 
 		if not entry_dn:
 			logging.error(f"[Restore-DomainObject] Object has no distinguishedName")
@@ -1000,15 +1005,17 @@ class PowerView:
 		if targetpath:
 			basedn = targetpath
 
+		rdn_prefix = "OU" if any(str(cls).casefold() == "organizationalunit" for cls in entry_classes) else "CN"
 		if entry_rdn:
-			new_dn = f"CN={entry_rdn},{basedn}"
+			rdn_value = entry_rdn
 		elif entry_san:
-			new_dn = f"CN={entry_san},{basedn}"
+			rdn_value = entry_san
 		elif entry_name:
-			new_dn = f"CN={entry_name},{basedn}"
+			rdn_value = entry_name.split('\nDEL:', 1)[0]
 		else:
-			cn_from_dn = entry_dn.split(',')[0].replace('CN=', '') if 'CN=' in entry_dn else 'UnknownObject'
-			new_dn = f"CN={cn_from_dn},{basedn}"
+			first_rdn = entry_dn.split(',', 1)[0]
+			rdn_value = first_rdn.split('=', 1)[1].split('\nDEL:', 1)[0] if '=' in first_rdn else 'UnknownObject'
+		new_dn = f"{rdn_prefix}={escape_rdn(rdn_value)},{basedn}"
 
 		logging.debug(f"[Restore-DomainObject] Found {entry_dn} in deleted objects container")
 		logging.warning(f"[Restore-DomainObject] Recovering object from deleted objects container into {new_dn}")
@@ -1087,7 +1094,7 @@ class PowerView:
 		return succeeded
 
 	def get_domainobjectowner(self, identity=None, ldapfilter=None, searchbase=None, args=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
-		ldapfilter = args.ldapfilter if hasattr(args, 'ldapfilter') and args.ldapfilter else None
+		ldapfilter = args.ldapfilter if hasattr(args, 'ldapfilter') and args.ldapfilter else ldapfilter
 		searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else searchbase
 		if not searchbase:
 			searchbase = self.root_dn
@@ -1116,14 +1123,18 @@ class PowerView:
 			raw=raw
 		)
 
+		sid_cache = {}
 		for i in range(len(objects)):
 			sd = objects[i].get('attributes', {}).get('nTSecurityDescriptor', None)
 			if not sd:
 				continue
-			ownersid = None
 			parser = ObjectOwner(objects[i])
-			ownersid = parser.read()
-			ownersid = "%s (%s)" % (self.convertfrom_sid(ownersid), ownersid)
+			owner_sid = parser.read()
+			if not owner_sid:
+				continue
+			if owner_sid not in sid_cache:
+				sid_cache[owner_sid] = self.convertfrom_sid(owner_sid)
+			ownersid = "%s (%s)" % (sid_cache[owner_sid], owner_sid)
 			objects[i] = modify_entry(
 				objects[i],
 				new_attributes = {
@@ -1136,7 +1147,7 @@ class PowerView:
 
 		return objects
 
-	def get_domainou(self, args=None, properties=[], identity=None, searchbase=None, resolve_gplink=False, search_scope=ldap3.SUBTREE, sd_flag=None, writable=False, no_cache=False, no_vuln_check=False, raw=False):
+	def get_domainou(self, args=None, properties=None, identity=None, searchbase=None, resolve_gplink=False, search_scope=ldap3.SUBTREE, sd_flag=None, writable=False, no_cache=False, no_vuln_check=False, raw=False):
 		def_prop = [
 			'objectClass',
 			'ou',
@@ -1195,29 +1206,32 @@ class PowerView:
 			sd_flag = 0x07
 
 			username = self.whoami.split('\\')[1] if "\\" in self.whoami else self.whoami
-			entries = self.get_domainobject(ldap_filter=f"(sAMAccountName={username})", properties=['objectSid', 'memberOf'])
+			entries = self.get_domainobject(ldap_filter=f"(sAMAccountName={escape_filter_chars(username)})", properties=['objectSid', 'memberOf'])
 			if len(entries) == 0:
-				logging.error(f"[Add-DomainCATemplateAcl] Current user {username} not found")
-				return False
+				logging.error(f"[Get-DomainOU] Current user {username} not found")
+				return []
 			elif len(entries) > 1:
-				logging.error(f"[Add-DomainCATemplateAcl] More than one current user {username} found")
-				return False
+				logging.error(f"[Get-DomainOU] More than one current user {username} found")
+				return []
 
 			current_user_sid = entries[0].get("attributes", {}).get("objectSid")
-			if current_user_sid in exclude_list:
-				exclude_list.remove(current_user_sid)
-			current_user_rid = f"-{current_user_sid.split('-')[-1]}"
-			if current_user_rid in exclude_rids:
-				exclude_rids.remove(current_user_rid)
+			if current_user_sid:
+				if current_user_sid in exclude_list:
+					exclude_list.remove(current_user_sid)
+				current_user_rid = f"-{current_user_sid.split('-')[-1]}"
+				if current_user_rid in exclude_rids:
+					exclude_rids.remove(current_user_rid)
 
 			member_of = entries[0].get("attributes", {}).get("memberOf", [])
 			if isinstance(member_of, str):
 				member_of = [member_of]
 			
 			for group in member_of:
-				group_entries = self.get_domainobject(ldap_filter=f"(distinguishedName={group})", properties=['objectSid'])
+				group_entries = self.get_domainobject(ldap_filter=f"(distinguishedName={escape_filter_chars(group)})", properties=['objectSid'])
 				for group_entry in group_entries:
 					group_sid = group_entry.get("attributes", {}).get("objectSid")
+					if not group_sid:
+						continue
 					if group_sid in exclude_list:
 						exclude_list.remove(group_sid)
 					group_rid = f"-{group_sid.split('-')[-1]}"
@@ -1257,6 +1271,20 @@ class PowerView:
 			raw=raw
 		)
 
+		gpo_map = {}
+		if resolve_gplink and entries:
+			all_gpos = self.get_domaingpo(properties=["cn", "name", "displayName"], no_cache=no_cache, no_vuln_check=True) or []
+			for gpo in all_gpos:
+				gattrs = gpo.get("attributes", {})
+				gname = gattrs.get("name") or gattrs.get("cn")
+				gdisplay = gattrs.get("displayName")
+				if isinstance(gname, list) and gname:
+					gname = gname[0]
+				if isinstance(gdisplay, list) and gdisplay:
+					gdisplay = gdisplay[0]
+				if gname and gdisplay:
+					gpo_map[str(gname).casefold()] = gdisplay
+
 		writable_entries = []
 		for entry in entries:
 			is_writable = False
@@ -1271,6 +1299,8 @@ class PowerView:
 
 				sd_parser = AccessControl.parse_sd(sd_data, raw=True)
 				for ace in sd_parser['Dacl']:
+					if ace.get('type') not in ('ACCESS_ALLOWED_ACE', 'ACCESS_ALLOWED_OBJECT_ACE'):
+						continue
 					trustee = ace['trustee']
 					permissions = ace['permissions']
 					if trustee in exclude_list:
@@ -1292,22 +1322,21 @@ class PowerView:
 					entry["attributes"].pop("nTSecurityDescriptor", None)
 
 			if resolve_gplink:
-				if len(entry['attributes']['gPLink']) == 0:
-					continue
-				gplinks = re.findall(r"(\{{0,1}([0-9a-fA-F]){8}-([0-9a-fA-F]){4}-([0-9a-fA-F]){4}-([0-9a-fA-F]){4}-([0-9a-fA-F]){12}\}{0,1})",entry["attributes"]["gPLink"],re.M)
-				if gplinks:
-					gplink_list = []
-					for guid in [guids[0] for guids in gplinks]:
-						gpo = self.get_domaingpo(identity=guid, properties=["displayName"])
-						if len(gpo) == 0:
-							logging.debug("[Get-DomainOU] gPLink not found. Cant resolve %s" % (guid))
-						elif len(gpo) > 1:
-							logging.debug("[Get-DomainOU] More than one gPLink found for %s. Ignoring..." % (guid))
-						else:
-							gplink_list.append("{} ({})".format(guid, gpo[0].get("attributes").get("displayName")))
-					
-					if len(gplink_list) != 0:
-						entry["attributes"]["gPLink"] = gplink_list
+				gplink_raw = entry.get('attributes', {}).get('gPLink')
+				if isinstance(gplink_raw, list):
+					gplink_raw = ''.join(str(x) for x in gplink_raw)
+				if gplink_raw:
+					gplinks = re.findall(r"(\{{0,1}([0-9a-fA-F]){8}-([0-9a-fA-F]){4}-([0-9a-fA-F]){4}-([0-9a-fA-F]){4}-([0-9a-fA-F]){12}\}{0,1})", str(gplink_raw), re.M)
+					if gplinks:
+						gplink_list = []
+						for guid in [guids[0] for guids in gplinks]:
+							gpo_display = gpo_map.get(guid.casefold())
+							if gpo_display:
+								gplink_list.append("{} ({})".format(guid, gpo_display))
+							else:
+								logging.debug("[Get-DomainOU] gPLink not found. Cant resolve %s" % (guid))
+						if gplink_list:
+							entry["attributes"]["gPLink"] = gplink_list
 
 			if writable:
 				if is_writable:
@@ -1320,13 +1349,22 @@ class PowerView:
 	def get_domainobjectacl(self, identity=None, security_identifier=None, ldapfilter=None, resolveguids=False, guids_map_dict=None, searchbase=None, args=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False, depth=0, include_ace_identity=False, *, interesting_only=False, rights_filter=None, include_broad_trustees=False, include_deleted=False):
 		include_ace_identity = include_ace_identity or bool(getattr(args, 'include_ace_identity', False))
 		if args:
-			security_identifier = args.security_identifier if hasattr(args, 'security_identifier') else security_identifier
-			depth = args.depth if hasattr(args, 'depth') else depth
-			searchbase = args.searchbase if hasattr(args, 'searchbase') else searchbase
-			ldapfilter = args.ldapfilter if hasattr(args, 'ldapfilter') else ldapfilter
-			no_cache = args.no_cache if hasattr(args, 'no_cache') else no_cache
-			no_vuln_check = args.no_vuln_check if hasattr(args, 'no_vuln_check') else no_vuln_check
-			raw = args.raw if hasattr(args, 'raw') else raw
+			if getattr(args, 'security_identifier', None):
+				security_identifier = args.security_identifier
+			if getattr(args, 'depth', None):
+				depth = args.depth
+			if getattr(args, 'searchbase', None):
+				searchbase = args.searchbase
+			if getattr(args, 'ldapfilter', None):
+				ldapfilter = args.ldapfilter
+			if getattr(args, 'resolveguids', False):
+				resolveguids = args.resolveguids
+			if getattr(args, 'no_cache', False):
+				no_cache = args.no_cache
+			if getattr(args, 'no_vuln_check', False):
+				no_vuln_check = args.no_vuln_check
+			if getattr(args, 'raw', False):
+				raw = args.raw
 		if identity is None and args and hasattr(args, 'identity') and args.identity:
 			identity = args.identity
 			
@@ -1343,9 +1381,9 @@ class PowerView:
 					attributes=['displayName', 'rightsGuid'], 
 					paged_size=1000, 
 					generator=True, 
-					search_scope=search_scope, 
+					search_scope=ldap3.SUBTREE, 
 					no_cache=no_cache, 
-					no_vuln_check=no_vuln_check,
+					no_vuln_check=True,
 					raw=True
 				)
 				for entry in entries:
@@ -1360,7 +1398,7 @@ class PowerView:
 					if rights_guid and display_name:
 						guids_dict[rights_guid] = display_name
 			except ldap3.core.exceptions.LDAPOperationResult:
-				logging.error(f"[Get-DomainObjectAcl] Error searching for GUIDs in {searchbase}. Ignoring...")
+				logging.error(f"[Get-DomainObjectAcl] Error searching for GUIDs in CN=Extended-Rights,{self.configuration_dn}. Ignoring...")
 
 		principal_SID = None
 		if security_identifier and not is_sid(security_identifier):
@@ -1368,7 +1406,7 @@ class PowerView:
 				identity=security_identifier, 
 				properties=['objectSid', 'memberOf'], 
 				no_cache=no_cache, 
-				searchbase=searchbase, 
+				searchbase=self.root_dn, 
 				no_vuln_check=no_vuln_check
 			)
 			
@@ -1394,7 +1432,7 @@ class PowerView:
 				identity=security_identifier,
 				properties=['objectSid', 'memberOf', 'sAMAccountName', 'cn'],
 				no_cache=no_cache,
-				searchbase=searchbase,
+				searchbase=self.root_dn,
 				no_vuln_check=no_vuln_check
 			)
 			start_attrs = start_entry[0].get('attributes', {}) if start_entry else {}
@@ -1417,10 +1455,10 @@ class PowerView:
 						continue
 					visited.add(dn)
 					group_entry = self.get_domainobject(
-						identity=dn,
+						identity=escape_filter_chars(dn),
 						properties=['objectSid', 'memberOf', 'sAMAccountName', 'cn'],
 						no_cache=no_cache,
-						searchbase=searchbase,
+						searchbase=self.root_dn,
 						no_vuln_check=no_vuln_check
 					)
 					if not group_entry:
@@ -1528,7 +1566,7 @@ class PowerView:
 			raw=raw
 		)
 
-	def get_domaincomputer(self, args=None, properties=[], identity=None, searchbase=None, resolvesids=False, ldapfilter=None, include_ip=False, include_laps=False, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
+	def get_domaincomputer(self, args=None, properties=None, identity=None, searchbase=None, resolvesids=False, ldapfilter=None, include_ip=False, include_laps=False, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
 		def_prop = [
 			'objectClass',
 			'lastLogonTimestamp',
@@ -1646,18 +1684,20 @@ class PowerView:
 			if hasattr(args, 'pre2k') and args.pre2k:
 				logging.debug("[Get-DomainComputer] Search for Pre-Created Windows 2000 computer")
 				ldap_filter += '(userAccountControl=4128)(logonCount=0)'
-			if hasattr(args, 'ldapfilter') and args.ldapfilter:
-				logging.debug(f'[Get-DomainComputer] Using additional LDAP filter: {args.ldapfilter}')
-				ldap_filter += f"{args.ldapfilter}"
+
+		if ldapfilter:
+			logging.debug(f'[Get-DomainComputer] Using additional LDAP filter: {ldapfilter}')
+			ldap_filter += f"{ldapfilter}"
 
 		laps_filter = bool(getattr(args, 'laps', False))
 		if include_laps or laps_filter:
 			laps_feature = self._resolve_schema_feature('LAPS', LAPS_SCHEMA_VARIANTS)
 			if laps_filter and not laps_feature:
 				return []
-			if laps_filter:
-				ldap_filter += laps_feature.presence_filter
-			properties.update(laps_feature.properties)
+			if laps_feature:
+				if laps_filter:
+					ldap_filter += laps_feature.presence_filter
+				properties.update(laps_feature.properties)
 
 		if include_ip and not any(prop.lower() == 'dnshostname' for prop in properties):
 			properties.add('dnsHostName')
@@ -1680,25 +1720,34 @@ class PowerView:
 		for entry in entries:
 
 			try:
-				if "msDS-AllowedToActOnBehalfOfOtherIdentity" in list(entry["attributes"].keys()):
-					val = entry.get("attributes", {}).get("msDS-AllowedToActOnBehalfOfOtherIdentity")
+				if "msDS-AllowedToActOnBehalfOfOtherIdentity" in entry.get("attributes", {}):
+					val = entry["attributes"]["msDS-AllowedToActOnBehalfOfOtherIdentity"]
 					if val is not None:
 						if isinstance(val, list):
+							resolved_vals = []
 							for v in val:
-								if is_sid(v):
-									entry["attributes"]["msDS-AllowedToActOnBehalfOfOtherIdentity"] = self.convertfrom_sid(v)
+								if isinstance(v, str) and is_sid(v):
+									resolved_vals.append(self.convertfrom_sid(v))
+								elif isinstance(v, bytes):
+									resolved_vals.extend(RBCD({'attributes': {'msDS-AllowedToActOnBehalfOfOtherIdentity': v}}).read())
 								else:
-									parser = RBCD(v)
-									entry["attributes"]["msDS-AllowedToActOnBehalfOfOtherIdentity"] = parser.read()
+									resolved_vals.append(v)
+							entry["attributes"]["msDS-AllowedToActOnBehalfOfOtherIdentity"] = resolved_vals
 						elif isinstance(val, str) and is_sid(val):
 							entry["attributes"]["msDS-AllowedToActOnBehalfOfOtherIdentity"] = self.convertfrom_sid(val)
-			except:
+						elif isinstance(val, bytes):
+							entry["attributes"]["msDS-AllowedToActOnBehalfOfOtherIdentity"] = [self.convertfrom_sid(s) for s in RBCD(entry).read()]
+			except Exception:
 				pass
 
 			try:
-				if "msDS-GroupMSAMembership" in list(entry["attributes"].keys()):
-					entry["attributes"]["msDS-GroupMSAMembership"] = self.convertfrom_sid(entry["attributes"]["msDS-GroupMSAMembership"])
-			except:
+				if "msDS-GroupMSAMembership" in entry.get("attributes", {}):
+					gmsa_val = entry["attributes"]["msDS-GroupMSAMembership"]
+					if isinstance(gmsa_val, list):
+						entry["attributes"]["msDS-GroupMSAMembership"] = [self.convertfrom_sid(s) if isinstance(s, str) else s for s in gmsa_val]
+					elif isinstance(gmsa_val, str):
+						entry["attributes"]["msDS-GroupMSAMembership"] = self.convertfrom_sid(gmsa_val)
+			except Exception:
 				pass
 		
 		return entries
@@ -1825,7 +1874,7 @@ class PowerView:
 			if is_dn(basedn):
 				parent_dn_entries = basedn
 			else:
-				logging.warning(f"[Add-DomainGMSA] -Basedn is not a valid DN. Using default: {parent_dn_entries}")
+				logging.error(f"[Add-DomainGMSA] -BaseDN '{basedn}' is not a valid DN")
 				return False
 
 		try:
@@ -1842,7 +1891,7 @@ class PowerView:
 				'sAMAccountName': f"{identity}$" if not identity.endswith('$') else identity,
 				'cn': identity,
 				'userAccountControl': 0x1000,  # WORKSTATION_TRUST_ACCOUNT
-				'dNSHostName': f"{identity}.{self.conn.get_domain()}" if not dnshostname else dnshostname,
+				'dNSHostName': f"{identity}.{self.domain}" if not dnshostname else dnshostname,
 				'msDS-ManagedPasswordInterval': 30,
 				'msDS-SupportedEncryptionTypes': 28, # RC4-HMAC,AES128,AES256
 			}
@@ -1907,6 +1956,7 @@ class PowerView:
 			logging.debug(f"[Remove-DomainGMSA] GMSA account {identity} is not a DN, searching for it")
 			entries = self.get_domainobject(
 				identity=identity,
+				ldap_filter="(objectClass=msDS-GroupManagedServiceAccount)",
 				properties=[
 					'objectSid',
 					'distinguishedName'
@@ -1958,11 +2008,13 @@ class PowerView:
 			identity = args.identity
 
 		# get source identity
+		extra_filter = getattr(args, 'ldapfilter', None)
+		rbcd_filter = f"(&(msDS-AllowedToActOnBehalfOfOtherIdentity=*){extra_filter})" if extra_filter else "(msDS-AllowedToActOnBehalfOfOtherIdentity=*)"
 		sourceObj = self.get_domainobject(
 			identity=identity,
 			properties=properties,
 			searchbase=searchbase,
-			ldap_filter="(msDS-AllowedToActOnBehalfOfOtherIdentity=*)",
+			ldap_filter=rbcd_filter,
 			sd_flag=0x05,
 			no_cache=no_cache,
 			no_vuln_check=no_vuln_check,
@@ -1975,65 +2027,52 @@ class PowerView:
 			return
 
 		for source in sourceObj:
-			entry = {
-				"SourceName": None,
-				"SourceType": None,
-				"SourceSID": None,
-				"SourceAccountControl": None,
-				"SourceDistinguishedName": None,
-				"ServicePrincipalName": None,
-				"DelegatedName": None,
-				"DelegatedType": None,
-				"DelegatedSID": None,
-				"DelegatedAccountControl": None,
-				"DelegatedDistinguishedName": None,
-			}
-
 			# resolve msDS-AllowedToActOnBehalfOfOtherIdentity
 			parser = RBCD(source)
-			sids = parser.read()
+			sids = parser.read() or []
 
-			source = source.get("attributes")
-			entry["SourceName"] = source.get("sAMAccountName")
-			entry["SourceType"] = source.get("sAMAccountType")
-			entry["SourceSID"] = source.get("objectSid")
-			entry["SourceAccountControl"] = source.get("userAccountControl")
-			entry["SourceDistinguishedName"] = source.get("distinguishedName")
-			entry["ServicePrincipalName"] = source.get("servicePrincipalName")
+			source_attrs = source.get("attributes", {})
+			base_entry = {
+				"SourceName": source_attrs.get("sAMAccountName"),
+				"SourceType": source_attrs.get("sAMAccountType"),
+				"SourceSID": source_attrs.get("objectSid"),
+				"SourceAccountControl": source_attrs.get("userAccountControl"),
+				"SourceDistinguishedName": source_attrs.get("distinguishedName"),
+				"ServicePrincipalName": source_attrs.get("servicePrincipalName"),
+			}
 
 			for sid in sids:
-				# resolve sid from delegateObj
-				delegateObj = self.get_domainobject(identity=sid, properties=properties, searchbase=searchbase)
+				entry = {
+					**base_entry,
+					"DelegatedName": None,
+					"DelegatedType": None,
+					"DelegatedSID": sid,
+					"DelegatedAccountControl": None,
+					"DelegatedDistinguishedName": None,
+				}
+				# resolve sid from delegateObj across domain root
+				delegateObj = self.get_domainobject(identity=sid, properties=properties, searchbase=self.root_dn)
 				if len(delegateObj) == 0:
-					logging.warning("Delegated object not found. Ignoring...")
+					logging.warning(f"[Get-DomainRBCD] Delegated object not found for {sid}")
 				elif len(delegateObj) > 1:
-					logging.warning("More than one delegated object found. Ignoring...")
+					logging.warning(f"[Get-DomainRBCD] More than one delegated object found for {sid}")
+				else:
+					delegate = delegateObj[0].get("attributes", {})
+					entry["DelegatedName"] = delegate.get("sAMAccountName")
+					entry["DelegatedType"] = delegate.get("sAMAccountType")
+					entry["DelegatedSID"] = delegate.get("objectSid")
+					entry["DelegatedAccountControl"] = delegate.get("userAccountControl")
+					entry["DelegatedDistinguishedName"] = delegate.get("distinguishedName")
 
-				for delegate in delegateObj:
-					try:
-						delegate = delegate.get("attributes")
-						entry["DelegatedName"] = delegate.get("sAMAccountName")
-						entry["DelegatedType"] = delegate.get("sAMAccountType")
-						entry["DelegatedSID"] = delegate.get("objectSid")
-						entry["DelegatedAccountControl"] = delegate.get("userAccountControl")
-						entry["DelegatedDistinguishedName"] = delegate.get("distinguishedName")
-					except IndexError:
-						logging.error(f"[IndexError] No object found for {sid}")
-						pass
-				
-				entries.append(
-							{
-								"attributes": dict(entry)
-							}
-						)
+				entries.append({"attributes": entry})
 		return entries
 
-	def get_domainwds(self, identity=None, properties=[], searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False, args=None):
+	def get_domainwds(self, identity=None, properties=None, searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False, args=None):
 		"""
 		List WDS servers which can host Distribution Points or MDT shares.
 		"""
 		properties = args.properties if hasattr(args, 'properties') and args.properties else properties
-		searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else self.root_dn
+		searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else (searchbase or self.root_dn)
 		no_cache = args.no_cache if hasattr(args, 'no_cache') and args.no_cache else no_cache
 		no_vuln_check = args.no_vuln_check if hasattr(args, 'no_vuln_check') and args.no_vuln_check else no_vuln_check
 		raw = args.raw if hasattr(args, 'raw') and args.raw else raw
@@ -2049,10 +2088,9 @@ class PowerView:
 				lambda value: f"(|(|(samAccountName={value})(name={value})(distinguishedName={value})))"
 			)
 
-		if args:
-			if args.ldapfilter:
-				ldap_filter += f"{args.ldapfilter}"
-				logging.debug(f'[Get-DomainWDS] Using additional LDAP filter: {args.ldapfilter}')
+		if args and getattr(args, 'ldapfilter', None):
+			ldap_filter += f"{args.ldapfilter}"
+			logging.debug(f'[Get-DomainWDS] Using additional LDAP filter: {args.ldapfilter}')
 
 		ldap_filter = f'(&(|(objectclass=intellimirrorSCP)(cn=*-Remote-Installation-Services)){identity_filter}{ldap_filter})'
 		logging.debug(f'[Get-DomainWDS] LDAP search filter: {ldap_filter}')
@@ -2099,7 +2137,7 @@ class PowerView:
 			))
 		return entries
 
-	def get_domaingroup(self, args=None, properties=[], identity=None, searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
+	def get_domaingroup(self, args=None, properties=None, identity=None, searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
 		def_prop = [
 			'adminCount',
 			'cn',
@@ -2117,7 +2155,10 @@ class PowerView:
 			'objectClass'
 		]
 
-		properties = set(properties or def_prop)
+		if args and hasattr(args, 'properties') and args.properties:
+			properties = set(args.properties)
+		else:
+			properties = set(properties or def_prop)
 		if not searchbase:
 			searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else self.root_dn
 
@@ -2134,7 +2175,9 @@ class PowerView:
 			def build_identity_filter(value):
 				if is_dn(value):
 					return f"(distinguishedName={value})"
-				return f"(|(|(samAccountName={value})(name={value})(cn={value})))"
+				if is_sid(value):
+					return f"(objectSid={value})"
+				return f"(|(samAccountName={value})(name={value})(cn={value}))"
 			identity_filter = self._build_identity_filter(identity_values, build_identity_filter)
 
 		if args:
@@ -2144,12 +2187,12 @@ class PowerView:
 				ldap_filter += f"{args.ldapfilter}"
 				logging.debug(f'[Get-DomainGroup] Using additional LDAP filter: {args.ldapfilter}')
 			if getattr(args, 'memberidentity', None):
-				entries = self.get_domainobject(identity=args.memberidentity)
+				entries = self.get_domainobject(identity=args.memberidentity, properties=['distinguishedName'])
 				if len(entries) == 0:
 					logging.info("Member identity not found. Try to use DN")
 					return []
 				memberidentity_dn = entries[0]['attributes']['distinguishedName']
-				ldap_filter += f"(member={memberidentity_dn})"
+				ldap_filter += f"(member={escape_filter_chars(memberidentity_dn)})"
 				logging.debug(f'[Get-DomainGroup] Filter is based on member property {ldap_filter}')
 
 		ldap_filter = f'(&(objectCategory=group){identity_filter}{ldap_filter})'
@@ -2180,11 +2223,11 @@ class PowerView:
 
 		new_entries = []
 		for member in group_members:
-			member_sid = member['attributes'].get('MemberSID', '')
+			member_sid = member['attributes'].get('MemberSID') or ''
 			# Normalise to string in case ldap3 returned bytes
 			if isinstance(member_sid, bytes):
 				member_sid = member_sid.decode('utf-8', errors='replace')
-			if cur_domain_sid not in member_sid:
+			if member_sid and cur_domain_sid not in member_sid:
 				new_entries.append(member)
 
 		return new_entries
@@ -2214,9 +2257,12 @@ class PowerView:
 							ldap_session = self._parent_powerview.ldap_session
 						else:
 							import concurrent.futures
-							with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+							executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+							try:
 								future = executor.submit(self.conn.get_domain_connection, group_domain)
 								ldap_session = future.result(timeout=10).ldap_session
+							finally:
+								executor.shutdown(wait=False)
 					except Exception as e:
 						logging.warning(f"[Get-DomainForeignUser] Cannot reach domain {group_domain}: {e}")
 						# Add a stub entry with available info
@@ -2232,7 +2278,7 @@ class PowerView:
 							 }
 							)
 						continue
-					ldap_filter = f"(&(objectCategory=group)(distinguishedName={group}))"
+					ldap_filter = f"(&(objectCategory=group)(distinguishedName={escape_filter_chars(group)}))"
 					with session_lock(ldap_session):
 						succeed = ldap_session.search(group_root_dn, ldap_filter, attributes='*')
 						if not succeed:
@@ -2282,7 +2328,7 @@ class PowerView:
 			haveForeign = False
 			group_identity_sam = ent['attributes']['sAMAccountName']
 			group_identity_dn = ent['attributes']['distinguishedName']
-			group_members = ent['attributes']['member']
+			group_members = ent['attributes'].get('member') or []
 			if isinstance(group_members, str):
 				group_members = [group_members]
 			
@@ -2295,7 +2341,7 @@ class PowerView:
 				for member_dn in group_members:
 					member_root_dn = dn2rootdn(member_dn)
 					member_domain = dn2domain(member_dn)
-					ldap_filter = f"(&(objectCategory=*)(|(distinguishedName={member_dn})))"
+					ldap_filter = f"(&(objectCategory=*)(|(distinguishedName={escape_filter_chars(member_dn)})))"
 
 					if len(member_domain) != 0 and member_domain.casefold() != self.domain.casefold():
 						# Try to resolve foreign member via cross-domain LDAP.
@@ -2309,9 +2355,12 @@ class PowerView:
 								ldap_session = self._parent_powerview.ldap_session
 							else:
 								import concurrent.futures
-								with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+								executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+								try:
 									future = executor.submit(self.conn.get_domain_connection, member_domain)
 									ldap_session = future.result(timeout=10).ldap_session
+								finally:
+									executor.shutdown(wait=False)
 						except Exception as e:
 							logging.warning(f"[Get-DomainGroupMember] Cannot reach domain {member_domain} for foreign member {member_dn}: {e}")
 							# Build a stub entry from the DN itself so we don't lose the member
@@ -2341,45 +2390,45 @@ class PowerView:
 							no_cache=no_cache
 						)
 
-					for ent in member_entries:
+					for member_ent in member_entries:
 						attr = {}
 						member_infos = {}
 						member_infos['GroupDomainName'] = group_identity_sam
 						member_infos['GroupDistinguishedName'] = group_identity_dn
 						# Handle both ldap3 Entry objects (.value) and dict-style entries
 						try:
-							member_infos['MemberDomain'] = ent['userPrincipalName'].value.split("@")[-1]
+							member_infos['MemberDomain'] = member_ent['userPrincipalName'].value.split("@")[-1]
 						except (AttributeError, KeyError, TypeError):
 							try:
-								member_infos['MemberDomain'] = ent['attributes']['userPrincipalName'].split("@")[-1]
+								member_infos['MemberDomain'] = member_ent['attributes']['userPrincipalName'].split("@")[-1]
 							except (KeyError, TypeError, AttributeError):
-								member_infos['MemberDomain'] = self.domain
+								member_infos['MemberDomain'] = member_domain or self.domain
 						try:
-							member_infos['MemberName'] = ent['sAMAccountName'].value
+							member_infos['MemberName'] = member_ent['sAMAccountName'].value
 						except (AttributeError, KeyError, TypeError):
 							try:
-								member_infos['MemberName'] = ent['attributes']['sAMAccountName']
+								member_infos['MemberName'] = member_ent['attributes']['sAMAccountName']
 							except (KeyError, TypeError):
 								pass
 						try:
-							member_infos['MemberDistinguishedName'] = ent['distinguishedName'].value
+							member_infos['MemberDistinguishedName'] = member_ent['distinguishedName'].value
 						except (AttributeError, KeyError, TypeError):
 							try:
-								member_infos['MemberDistinguishedName'] = ent['attributes']['distinguishedName']
+								member_infos['MemberDistinguishedName'] = member_ent['attributes']['distinguishedName']
 							except (KeyError, TypeError):
 								pass
 						try:
-							member_infos['MemberSID'] = ent['objectSid'].value
+							member_infos['MemberSID'] = member_ent['objectSid'].value
 						except (AttributeError, KeyError, TypeError):
 							try:
-								member_infos['MemberSID'] = ent['attributes']['objectSid']
+								member_infos['MemberSID'] = member_ent['attributes']['objectSid']
 							except (KeyError, TypeError):
 								pass
 
 						attr['attributes'] = member_infos
 						new_entries.append(attr.copy())
 			else:
-				ldap_filter = f"(&(objectCategory=*)(memberof:1.2.840.113556.1.4.1941:={group_identity_dn}))"
+				ldap_filter = f"(&(objectCategory=*)(memberof:1.2.840.113556.1.4.1941:={escape_filter_chars(group_identity_dn)}))"
 				member_entries = self.ldap_session.extend.standard.paged_search(
 					self.root_dn,
 					ldap_filter,
@@ -2416,7 +2465,7 @@ class PowerView:
 
 		return new_entries
 
-	def get_domaingpo(self, args=None, properties=[], identity=None, searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
+	def get_domaingpo(self, args=None, properties=None, identity=None, searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
 		def_prop = [
 			'objectClass',
 			'cn',
@@ -2483,45 +2532,58 @@ class PowerView:
 			identity = args.identity
 		new_entries = []
 		entries = self.get_domaingpo(identity=identity)
-		if len(entries) == 0:
+		if not entries:
 			logging.error("[Get-DomainGPOLocalGroup] No GPO object found")
 			return
 
+		smb_host = host2ip(self.dc_ip, self.nameserver, 3, True, use_system_ns=self.use_system_nameserver) if not self.use_kerberos else self.dc_ip
+		conn = self.conn.init_smb_session(smb_host)
+		share = 'sysvol'
+
 		for entry in entries:
-			new_dict = {}
 			try:
-				gpcfilesyspath = f"{entry['attributes']['gPCFileSysPath']}\\MACHINE\\Microsoft\\Windows NT\\SecEdit\\GptTmpl.inf"
-
-				conn = self.conn.init_smb_session(host2ip(self.dc_ip, self.nameserver, 3, True, use_system_ns=self.use_system_nameserver) if not self.use_kerberos else self.dc_ip)
-
-				share = 'sysvol'
+				gpc_path = entry.get('attributes', {}).get('gPCFileSysPath')
+				if not gpc_path:
+					continue
+				gpcfilesyspath = f"{gpc_path}\\MACHINE\\Microsoft\\Windows NT\\SecEdit\\GptTmpl.inf"
 				filepath = ''.join(gpcfilesyspath.lower().split(share)[1:])
-
 				fh = BytesIO()
 				try:
-					conn.getFile(share, filepath, fh.write)
-				except:
-					pass
-				output = fh.getvalue()
-				encoding = chardet.detect(output)["encoding"]
-				error_msg = "[-] Output cannot be correctly decoded, are you sure the text is readable ?"
-				if encoding:
+					try:
+						conn.getFile(share, filepath, fh.write)
+					except Exception:
+						continue
+					output = fh.getvalue()
+					encoding = chardet.detect(output)["encoding"]
+					if not encoding:
+						continue
 					data_content = output.decode(encoding)
 					found, infobject = parse_inicontent(filecontent=data_content)
 					if found:
-						if len(infobject) == 2:
-							new_dict['attributes'] = {'GPODisplayName': entry['attributes']['displayName'], 'GPOName': entry['attributes']['name'], 'GPOPath': entry['attributes']['gPCFileSysPath'], 'GroupName': self.convertfrom_sid(infobject[0]['sids']),'GroupSID':infobject[0]['sids'],'GroupMemberOf': f"{infobject[0]['memberof']}" if infobject[0]['memberof'] else "{}", 'GroupMembers': f"{infobject[1]['members']}" if infobject[1]['members'] else "{}"}
-							new_entries.append(new_dict.copy())
-						else:
-							for i in range(0,len(infobject),2):
-								new_dict['attributes'] = {'GPODisplayName': entry['attributes']['displayName'], 'GPOName': entry['attributes']['name'], 'GPOPath': entry['attributes']['gPCFileSysPath'], 'GroupName':self.convertfrom_sid(infobject[i]['sids']) ,'GroupSID':infobject[i]['sids'],'GroupMemberOf': f"{infobject[i]['memberof']}" if infobject[i]['memberof'] else "{}", 'GroupMembers': f"{infobject[i+1]['members']}" if infobject[i+1]['members'] else "{}"}
-								new_entries.append(new_dict.copy())
+						grouped = {}
+						for item in infobject:
+							sid = item.get('sids', '')
+							if sid not in grouped:
+								grouped[sid] = {'memberof': '', 'members': ''}
+							if item.get('memberof'):
+								grouped[sid]['memberof'] = item['memberof']
+							if item.get('members'):
+								grouped[sid]['members'] = item['members']
+						for sid, info in grouped.items():
+							new_entries.append({
+								'attributes': {
+									'GPODisplayName': entry['attributes'].get('displayName'),
+									'GPOName': entry['attributes'].get('name'),
+									'GPOPath': gpc_path,
+									'GroupName': self.convertfrom_sid(sid),
+									'GroupSID': sid,
+									'GroupMemberOf': f"{info['memberof']}" if info['memberof'] else "{}",
+									'GroupMembers': f"{info['members']}" if info['members'] else "{}",
+								}
+							})
+				finally:
 					fh.close()
-				else:
-					fh.close()
-					continue
-
-			except ldap3.core.exceptions.LDAPKeyError as e:
+			except (ldap3.core.exceptions.LDAPKeyError, KeyError):
 				pass
 		return new_entries
 
@@ -2623,7 +2685,7 @@ class PowerView:
 				continue
 		return policy_settings
 
-	def get_domaintrust(self, args=None, properties=[], identity=None, searchbase=None, search_scope=ldap3.SUBTREE, sd_flag=None, no_cache=False, no_vuln_check=False, raw=False):
+	def get_domaintrust(self, args=None, properties=None, identity=None, searchbase=None, search_scope=ldap3.SUBTREE, sd_flag=None, no_cache=False, no_vuln_check=False, raw=False):
 		def_prop = [
 			'objectClass',
 			'name',
@@ -2639,7 +2701,10 @@ class PowerView:
 			"msDS-TrustForestTrustInfo"
 		]
 
-		properties = set(properties or def_prop)
+		if args and hasattr(args, 'properties') and args.properties:
+			properties = set(args.properties)
+		else:
+			properties = set(properties or def_prop)
 		if not searchbase:
 			searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else self.root_dn
 
@@ -2657,10 +2722,9 @@ class PowerView:
 				lambda value: f"(name={value})"
 			)
 		
-		if args:
-			if args.ldapfilter:
-				logging.debug(f'[Get-DomainTrust] Using additional LDAP filter: {args.ldapfilter}')
-				ldap_filter += f"{args.ldapfilter}"
+		if args and getattr(args, 'ldapfilter', None):
+			logging.debug(f'[Get-DomainTrust] Using additional LDAP filter: {args.ldapfilter}')
+			ldap_filter += f"{args.ldapfilter}"
 		
 		ldap_filter = f'(&(objectClass=trustedDomain){identity_filter}{ldap_filter})'
 		logging.debug(f'[Get-DomainTrust] LDAP search filter: {ldap_filter}')
@@ -2773,22 +2837,6 @@ class PowerView:
 			logging.error("[Get-DomainTrustMapping] No trusts discovered")
 		return results
 
-	def convertto_uacvalue(self, value, args=None, output=False):
-		if value.isdigit() or not isinstance(value, str):
-			raise ValueError("Value is not a string")
-
-		logging.debug(f"[ConvertTo-UACValue] Converting UAC name to value: {value}")
-		value = LDAP.parse_uac_name_to_value(value)
-		entries = [
-			{
-				"attributes": {
-					"Name": value.split(','),
-					"UACValue": value
-				}
-			}
-		]
-		return entries
-
 	def convertfrom_uacvalue(self, value, args=None, output=False):
 		values = UAC.parse_value_tolist(value)
 		entries = []
@@ -2808,11 +2856,16 @@ class PowerView:
 		domain = None
 		username = username.lower()
 		if "\\" in username:
-			domain, username = username.split("\\")
+			domain, username = username.split("\\", 1)
 			domain = domain.lower()
 
 		try:
-			if domain is not None and domain not in self.domain.lower():
+			same_domain = (
+				domain is None
+				or domain == self.domain.lower()
+				or (self.flatName and domain == self.flatName.lower())
+			)
+			if not same_domain:
 				entries = self.execute_in_domain(
 					domain,
 					self.get_domainobject,
@@ -2826,9 +2879,9 @@ class PowerView:
 				)
 			
 			if len(entries) == 0:
-				for sid, name in WELL_KNOWN_SIDS.items():
-					if username.lower() == name.lower():
-						return sid
+				wk = resolve_WellKnownSID(username)
+				if wk:
+					return wk['objectSid']
 				logging.warning(f"[ConvertTo-SID] User {username} not found in the domain or well-known SIDs")
 				return
 			elif len(entries) > 1:
@@ -2837,9 +2890,9 @@ class PowerView:
 			else:
 				return entries[0]['attributes']['objectSid'][0] if isinstance(entries[0]['attributes']['objectSid'], list) else entries[0]['attributes']['objectSid']
 		except Exception as e:
-			for sid, name in WELL_KNOWN_SIDS.items():
-				if username.lower() == name.lower():
-					return sid
+			wk = resolve_WellKnownSID(username)
+			if wk:
+				return wk['objectSid']
 			logging.warning(f"[ConvertTo-SID] Error looking up SID for {username}: {str(e)}")
 			return
 
@@ -2850,13 +2903,13 @@ class PowerView:
 			searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else self.root_dn
 		no_cache = no_cache or getattr(getattr(self, 'args', None), 'no_cache', False)
 		if not identity:
-			ldap_filter = f"(|(|(objectSid={objectsid})))"
+			ldap_filter = f"(objectSid={objectsid})"
 			logging.debug(f"[ConvertFrom-SID] LDAP search filter: {ldap_filter}")
 
 			entries = self.ldap_session.extend.standard.paged_search(
 				searchbase, 
 				ldap_filter, 
-				attributes=['sAMAccountName','name'], 
+				attributes=['sAMAccountName', 'name', 'objectClass'], 
 				paged_size=1000, 
 				generator=True, 
 				no_cache=no_cache,
@@ -2870,25 +2923,30 @@ class PowerView:
 				logging.warning(f"[ConvertFrom-SID] Multiple objects found for {objectsid}")
 				return objectsid
 
-			try:
-				sam_account_name = entries[0]['attributes']['sAMAccountName']
-				if isinstance(sam_account_name, list):
-					sam_account_name = sam_account_name[0]
-				identity = f"{self.flatName}\\{sam_account_name}"
-			except (IndexError, KeyError):
-				try:
-					name = entries[0]['attributes']['name']
-					if isinstance(name, list):
-						name = name[0]
-					identity = f"{self.flatName}\\{name}"
-				except (IndexError, KeyError):
+			attrs = entries[0].get('attributes', {})
+			obj_classes = attrs.get('objectClass') or []
+			if isinstance(obj_classes, str):
+				obj_classes = [obj_classes]
+			is_fsp = any(str(c).casefold() == 'foreignsecurityprincipal' for c in obj_classes)
+
+			sam_account_name = attrs.get('sAMAccountName')
+			if isinstance(sam_account_name, list):
+				sam_account_name = sam_account_name[0] if sam_account_name else None
+			if sam_account_name:
+				identity = sam_account_name if is_fsp else f"{self.flatName}\\{sam_account_name}"
+			else:
+				name = attrs.get('name')
+				if isinstance(name, list):
+					name = name[0] if name else None
+				if not name:
 					return objectsid
+				identity = name if is_fsp else f"{self.flatName}\\{name}"
 
 		if output:
 			print("%s" % identity)
 		return identity
 
-	def get_domain(self, args=None, properties=[], identity=None, searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
+	def get_domain(self, args=None, properties=None, identity=None, searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False, _fallback_retried=False):
 		properties = args.properties if hasattr(args, 'properties') and args.properties else properties
 		if not properties:
 			properties = ALL_ATTRIBUTES
@@ -2909,10 +2967,9 @@ class PowerView:
 				return f"(|(name={value})(distinguishedName={value}))"
 			identity_filter = self._build_identity_filter(identity_values, build_identity_filter)
 
-		if args:
-			if args.ldapfilter:
-				logging.debug(f'[Get-Domain] Using additional LDAP filter: {args.ldapfilter}')
-				ldap_filter += f'{args.ldapfilter}'
+		if args and getattr(args, 'ldapfilter', None):
+			logging.debug(f'[Get-Domain] Using additional LDAP filter: {args.ldapfilter}')
+			ldap_filter += f'{args.ldapfilter}'
 
 		ldap_filter = f'(&(objectClass=domain){identity_filter}{ldap_filter})'
 		logging.debug(f'[Get-Domain] LDAP search filter: {ldap_filter}')
@@ -2930,9 +2987,9 @@ class PowerView:
 				raw=raw
 			)
 		except ADWSError as e:
-			if 'The size limit was exceeded' in str(e):
-				logging.warning("[Get-Domain: ADWSError] The size limit was exceeded. Retying with smaller attributes")
-				properties = [
+			if not _fallback_retried and 'The size limit was exceeded' in str(e):
+				logging.warning("[Get-Domain: ADWSError] The size limit was exceeded. Retrying with smaller attributes")
+				fallback_properties = [
 					'name',
 					'objectGUID',
 					'objectCategory',
@@ -2951,11 +3008,11 @@ class PowerView:
 					'minPwdAge',
 					'instanceType'
 				]
-				return self.get_domain(args=args, properties=properties, identity=identity, searchbase=searchbase, search_scope=search_scope, no_cache=no_cache, no_vuln_check=no_vuln_check, raw=raw)
+				return self.get_domain(args=None, properties=fallback_properties, identity=identity_values or identity, searchbase=searchbase, search_scope=search_scope, no_cache=no_cache, no_vuln_check=no_vuln_check, raw=raw, _fallback_retried=True)
 			else:
 				raise e
 
-	def get_domaindnszone(self, identity=None, properties=[], legacy=False, forest=False, get_all=False, searchbase=None, args=None, search_scope=ldap3.LEVEL, no_cache=False, no_vuln_check=False, raw=False):
+	def get_domaindnszone(self, identity=None, properties=None, legacy=False, forest=False, get_all=False, searchbase=None, args=None, search_scope=ldap3.LEVEL, no_cache=False, no_vuln_check=False, raw=False):
 		def_prop = [
 			'objectClass',
 			'name',
@@ -2981,8 +3038,8 @@ class PowerView:
 		if not searchbase:
 			naming_contexts = getattr(self, 'naming_contexts', [])
 			if naming_contexts:
-				domain_dnszones_dn = next((ctx for ctx in naming_contexts if ctx.startswith("DC=DomainDnsZones")), None)
-				forest_dnszones_dn = next((ctx for ctx in naming_contexts if ctx.startswith("DC=ForestDnsZones")), None)
+				domain_dnszones_dn = next((ctx for ctx in naming_contexts if ctx.casefold().startswith("dc=domaindnszones")), None)
+				forest_dnszones_dn = next((ctx for ctx in naming_contexts if ctx.casefold().startswith("dc=forestdnszones")), None)
 			else:
 				domain_dnszones_dn = None
 				forest_dnszones_dn = None
@@ -3009,40 +3066,26 @@ class PowerView:
 		
 		ldap_filter = f"(&(objectClass=dnsZone){identity_filter})"
 
-		if isinstance(searchbase, list):
-			entries = []
-			for base in searchbase:
-				logging.debug(f"[Get-DomainDNSZone] Search base: {base}")
-				logging.debug(f"[Get-DomainDNSZone] LDAP Filter string: {ldap_filter}")
-				try:
-					entries.extend(self.ldap_session.extend.standard.paged_search(
-						base,
-						ldap_filter,
-						attributes=properties,
-						paged_size=1000,
-						generator=False,
-						search_scope=search_scope,
-						no_cache=no_cache,
-						no_vuln_check=no_vuln_check,
-						raw=raw
-					))
-				except ldap3.core.exceptions.LDAPNoSuchObjectResult:
-					logging.error(f"[Get-DomainDNSZone] No such object: {base}. Skipping...")
-					continue
-		else:
-			logging.debug(f"[Get-DomainDNSZone] Search base: {searchbase}")
+		bases = searchbase if isinstance(searchbase, list) else [searchbase]
+		entries = []
+		for base in bases:
+			logging.debug(f"[Get-DomainDNSZone] Search base: {base}")
 			logging.debug(f"[Get-DomainDNSZone] LDAP Filter string: {ldap_filter}")
-			entries = self.ldap_session.extend.standard.paged_search(
-				searchbase,
-				ldap_filter,
-				attributes=properties,
-				paged_size=1000,
-				generator=False,
-				search_scope=search_scope,
-				no_cache=no_cache,
-				no_vuln_check=no_vuln_check,
-				raw=raw
-			)
+			try:
+				entries.extend(self.ldap_session.extend.standard.paged_search(
+					base,
+					ldap_filter,
+					attributes=properties,
+					paged_size=1000,
+					generator=False,
+					search_scope=search_scope,
+					no_cache=no_cache,
+					no_vuln_check=no_vuln_check,
+					raw=raw
+				))
+			except ldap3.core.exceptions.LDAPNoSuchObjectResult:
+				logging.error(f"[Get-DomainDNSZone] No such object: {base}. Skipping...")
+				continue
 
 		if not legacy and not forest:
 			for entry in entries:
@@ -3050,16 +3093,17 @@ class PowerView:
 					if entry.get('attributes', {}).get('type'):
 						continue
 
-					if 'DomainDnsZone' in entry['dn']:
+					dn_lower = entry['dn'].lower()
+					if 'domaindnszone' in dn_lower:
 						entry['attributes']['type'] = 'domain'
-					elif 'ForestDnsZone' in entry['dn']:
+					elif 'forestdnszone' in dn_lower:
 						entry['attributes']['type'] = 'forest'
-					elif 'System' in entry['dn']:
+					elif 'cn=system,' in dn_lower:
 						entry['attributes']['type'] = 'legacy'
 
 		return entries
 
-	def get_domaindnsrecord(self, identity=None, zonename=None, properties=[], legacy=False, forest=False, record_type=None, searchbase=None, args=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
+	def get_domaindnsrecord(self, identity=None, zonename=None, properties=None, legacy=False, forest=False, record_type=None, searchbase=None, args=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
 		def_prop = [
 			'name',
 			'distinguishedName',
@@ -3089,8 +3133,8 @@ class PowerView:
 		if not searchbase:
 			naming_contexts = getattr(self, 'naming_contexts', [])
 			if naming_contexts:
-				domain_dnszones_dn = next((ctx for ctx in naming_contexts if ctx.startswith("DC=DomainDnsZones")), None)
-				forest_dnszones_dn = next((ctx for ctx in naming_contexts if ctx.startswith("DC=ForestDnsZones")), None)
+				domain_dnszones_dn = next((ctx for ctx in naming_contexts if ctx.casefold().startswith("dc=domaindnszones")), None)
+				forest_dnszones_dn = next((ctx for ctx in naming_contexts if ctx.casefold().startswith("dc=forestdnszones")), None)
 			else:
 				domain_dnszones_dn = None
 				forest_dnszones_dn = None
@@ -3110,8 +3154,9 @@ class PowerView:
 			logging.error(f"[Get-DomainDNSRecord] No zones found")
 			return []
 
-		if record_type:
-			properties.append('dnsRecord') if properties else def_prop.append('dnsRecord')
+		query_props = list(properties) if properties else list(def_prop)
+		if record_type and not any(p.casefold() == 'dnsrecord' for p in query_props):
+			query_props.append('dnsRecord')
 
 		processed_entries = []
 		
@@ -3128,7 +3173,7 @@ class PowerView:
 				dns_entries = self.ldap_session.extend.standard.paged_search(
 					zoneDN, 
 					ldap_filter,
-					attributes=properties or def_prop, 
+					attributes=query_props, 
 					paged_size=1000, 
 					generator=False,
 					search_scope=search_scope, 
@@ -3148,31 +3193,24 @@ class PowerView:
 						dns_records = [dns_records]
 					
 					for record in dns_records:
-						processed_entry = entry.copy()
 						if not isinstance(record, bytes):
 							record = record.encode()
 						
 						dr = DNS_RECORD(record)
-						processed_entry = modify_entry(
-							processed_entry,
-							new_attributes={
-								'TTL': dr['TtlSeconds'],
-								'TimeStamp': dr['TimeStamp'],
-								'UpdatedAtSerial': dr['Serial'],
-							}
-						)
-						
 						parsed_data = DNS_UTIL.parse_record_data(dr)
-						if parsed_data:
-							if record_type and parsed_data.get('RecordType') and parsed_data.get('RecordType').lower() != record_type.lower():
+						if record_type:
+							parsed_type = parsed_data.get('RecordType') if isinstance(parsed_data, dict) else None
+							if not parsed_type or parsed_type.lower() != record_type.lower():
 								continue
-							for data in parsed_data:
-								processed_entry = modify_entry(
-									processed_entry,
-									new_attributes={
-										data: parsed_data[data]
-									}
-								)
+
+						new_attrs = {
+							'TTL': dr['TtlSeconds'],
+							'TimeStamp': dr['TimeStamp'],
+							'UpdatedAtSerial': dr['Serial'],
+						}
+						if isinstance(parsed_data, dict):
+							new_attrs.update(parsed_data)
+						processed_entry = modify_entry(entry.copy(), new_attributes=new_attrs)
 						
 						if properties:
 							new_dict = filter_entry(processed_entry["attributes"], properties)
@@ -3182,12 +3220,12 @@ class PowerView:
 						processed_entries.append({
 							"attributes": new_dict
 						})
-				else:
+				elif not record_type:
 					processed_entries.append(entry)
 			
 		return processed_entries
 
-	def get_domainsccm(self, args=None, properties=[], identity=None, searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
+	def get_domainsccm(self, args=None, properties=None, identity=None, searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
 		catalog = SchemaCatalog.from_server(getattr(self, 'ldap_server', None))
 		if catalog.available and not catalog.has_class('mSSMSManagementPoint'):
 			logging.info('[Get-DomainSCCM] The directory schema does not contain SCCM management points')
@@ -3320,7 +3358,7 @@ class PowerView:
 
 				web_enrollment = ca_fetch.check_web_enrollment(target_name)
 
-				if not any(web_enrollment) and (target_ip.casefold() != target_name.casefold()):
+				if not any(web_enrollment) and target_ip and (target_ip.casefold() != target_name.casefold()):
 					logging.debug("[Get-DomainCA] Trying to check web enrollment with IP")
 					web_enrollment = ca_fetch.check_web_enrollment(target_ip)
 
@@ -3337,7 +3375,7 @@ class PowerView:
 
 	def remove_domaincatemplate(self, identity, searchbase=None, args=None):
 		if not searchbase:
-			searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else f"CN=Certificate Templates,CN=Public Key Services,CN=Services,CN=Configuration,{self.root_dn}"
+			searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else f"CN=Certificate Templates,CN=Public Key Services,CN=Services,{self.configuration_dn}"
 		identity_values = self._resolve_identity_values(identity, args)
 		if len(identity_values) > 1:
 			results = []
@@ -3346,42 +3384,52 @@ class PowerView:
 			return all(result is True for result in results)
 		identity = identity_values[0] if identity_values else None
 		ca_fetch = CAEnum(self)
-		templates = ca_fetch.get_certificate_templates(identity=identity, ca_search_base=searchbase)
+		templates = ca_fetch.get_certificate_templates(
+			properties=['name', 'distinguishedName', 'msPKI-Cert-Template-OID'],
+			ca_search_base=searchbase,
+			identity=identity,
+		)
 		if len(templates) > 1:
 			logging.error(f"[Remove-DomainCATemplate] Multiple certificates found with name {identity}")
-			return
+			return False
 		if len(templates) == 0:
 			logging.error(f"[Remove-DomainCATemplate] Template {identity} not found in domain")
-			return
+			return False
 
-		# delete operation
-		# delete template from Certificate Templates
-		# unissue the template
+		tmpl_attrs = templates[0].get('attributes', {})
+		tmpl_name = tmpl_attrs.get('name')
+		tmpl_dn = tmpl_attrs.get('distinguishedName') or templates[0].get('dn')
+		oid = tmpl_attrs.get('msPKI-Cert-Template-OID')
+
+		# unissue the template from any CAs
 		cas = ca_fetch.fetch_enrollment_services()
 		for ca in cas:
-			if self.ldap_session.modify(ca["distinguishedName"].value, {'certificateTemplates':[(ldap3.MODIFY_DELETE,[templates[0]["name"].value])]}):
-				logging.debug(f"[Remove-DomainCATemplate] Template {templates[0]['name'].value} is no longer issued")
+			ca_dn = ca.get('attributes', {}).get('distinguishedName') or ca.get('dn')
+			if not ca_dn or not tmpl_name:
+				continue
+			if self.ldap_session.modify(ca_dn, {'certificateTemplates': [(ldap3.MODIFY_DELETE, [tmpl_name])]}):
+				logging.debug(f"[Remove-DomainCATemplate] Template {tmpl_name} is no longer issued")
 			else:
 				logging.warning(f"[Remove-DomainCATemplate] Failed to remove template from CA. Skipping...")
 		
 		# delete template oid
-		oid = templates[0]["msPKI-Cert-Template-OID"].value
-		template_oid = self.get_domainobject(identity_filter=f'(|(msPKI-Cert-Template-OID={oid}))',searchbase=f"CN=OID,CN=Public Key Services,CN=Services,CN=Configuration,{self.root_dn}", properties=['distinguishedName'])
-		if len(template_oid) > 1:
-			logging.error("[Remove-DomainCATemplate] Multiple OIDs found. Ignoring..")
-		elif len(template_oid) == 0:
-			logging.error("[Remove-DomainCATemplate] Template OID not found in domain. Ignoring...")
-
-		oid_dn = template_oid[0]['attributes']['distinguishedName']
-		logging.debug(f"[Remove-DomainCATemplate] Found template oid {oid_dn}")
-		logging.debug(f"[Remove-DomainCATemplate] Deleting {oid_dn}")
-		if self.ldap_session.delete(oid_dn):
-			logging.debug(f"[Remove-DomainCATemplate] Template oid {oid} removed")
-		else:
-			logging.warning(f"[Remove-DomainCATemplate] Failed to remove template oid {oid}. Ignoring...")
+		if oid:
+			template_oid = self.get_domainobject(identity_filter=f'(msPKI-Cert-Template-OID={escape_filter_chars(oid)})', searchbase=f"CN=OID,CN=Public Key Services,CN=Services,{self.configuration_dn}", properties=['distinguishedName'])
+			if len(template_oid) > 1:
+				logging.error("[Remove-DomainCATemplate] Multiple OIDs found. Ignoring..")
+			elif len(template_oid) == 0:
+				logging.error("[Remove-DomainCATemplate] Template OID not found in domain. Ignoring...")
+			else:
+				oid_dn = template_oid[0]['attributes']['distinguishedName']
+				logging.debug(f"[Remove-DomainCATemplate] Found template oid {oid_dn}")
+				logging.debug(f"[Remove-DomainCATemplate] Deleting {oid_dn}")
+				if self.ldap_session.delete(oid_dn):
+					logging.debug(f"[Remove-DomainCATemplate] Template oid {oid} removed")
+				else:
+					logging.warning(f"[Remove-DomainCATemplate] Failed to remove template oid {oid}. Ignoring...")
 
 		# delete template
-		if self.ldap_session.delete(templates[0].entry_dn):
+		if tmpl_dn and self.ldap_session.delete(tmpl_dn):
 			logging.info(f"[Remove-DomainCATemplate] Success! {identity} template deleted")
 			return True
 		else:
@@ -3460,28 +3508,52 @@ class PowerView:
 				logging.error(f"[Enable-RDP] {computer} RDP port 3389 is already open")
 				port_open = True
 		
+		succeed = True
 		if not port_open:
+			dce = None
 			try:
 				reg = RemoteOperations(self.conn)
 				dce = reg.connect(identity)
-				succeed = reg.add(dce, 'HKLM\\System\\CurrentControlSet\\Control\\Terminal Server', 'fDenyTSConnections', 'REG_DWORD', "0")
-				logging.info(f"[Enable-RDP] RDP enabled on {computer}")
+				succeed = bool(reg.add(dce, 'HKLM\\System\\CurrentControlSet\\Control\\Terminal Server', 'fDenyTSConnections', 'REG_DWORD', "0"))
+				if succeed:
+					logging.info(f"[Enable-RDP] RDP enabled on {computer}")
+				else:
+					logging.error(f"[Enable-RDP] Failed to enable RDP on {computer}")
 			except Exception as e:
+				succeed = False
 				if self.args.stack_trace:
 					raise e
 				else:
 					logging.error(f"[Enable-RDP] Failed to enable RDP on {computer}: {e}")
+			finally:
+				if dce is not None:
+					try:
+						dce.disconnect()
+					except Exception:
+						pass
 
 		if disable_restricted_admin:
+			dce = None
 			try:
 				reg = RemoteOperations(self.conn)
 				dce = reg.connect(identity)
-				succeed = reg.add(dce, 'HKLM\\System\\CurrentControlSet\\Control\\Lsa', 'DisableRestrictedAdmin', 'REG_DWORD', "0")
-				logging.info(f"[Enable-RDP] Disabled restricted admin on {computer}")
+				ra_ok = bool(reg.add(dce, 'HKLM\\System\\CurrentControlSet\\Control\\Lsa', 'DisableRestrictedAdmin', 'REG_DWORD', "0"))
+				if ra_ok:
+					logging.info(f"[Enable-RDP] Disabled restricted admin on {computer}")
+				else:
+					logging.error(f"[Enable-RDP] Failed to disable restricted admin on {computer}")
+				succeed = succeed and ra_ok
 			except Exception as e:
+				succeed = False
 				logging.error(f"[Enable-RDP] Failed to disable restricted admin on {computer}: {e}")
+			finally:
+				if dce is not None:
+					try:
+						dce.disconnect()
+					except Exception:
+						pass
 
-		return True
+		return succeed
 
 	def disable_rdp(self, computer=None, no_verify=False, disable_restricted_admin=False, args=None):
 		computer = args.computer if hasattr(args, 'computer') and args.computer else computer
@@ -3498,18 +3570,28 @@ class PowerView:
 				logging.error(f"[Disable-RDP] {computer} RDP port 3389 is already closed")
 				return False
 		
+		dce = None
 		try:
 			reg = RemoteOperations(self.conn)
 			dce = reg.connect(identity)
-			succeed = reg.add(dce, 'HKLM\\System\\CurrentControlSet\\Control\\Terminal Server', 'fDenyTSConnections', 'REG_DWORD', "1")
-			logging.info(f"[Disable-RDP] RDP disabled on {computer}")
+			succeed = bool(reg.add(dce, 'HKLM\\System\\CurrentControlSet\\Control\\Terminal Server', 'fDenyTSConnections', 'REG_DWORD', "1"))
+			if succeed:
+				logging.info(f"[Disable-RDP] RDP disabled on {computer}")
+			else:
+				logging.error(f"[Disable-RDP] Failed to disable RDP on {computer}")
+			return succeed
 		except Exception as e:
 			if self.args.stack_trace:
 				raise e
 			else:
 				logging.error(f"[Disable-RDP] Failed to disable RDP on {computer}: {e}")
-
-		return True
+			return False
+		finally:
+			if dce is not None:
+				try:
+					dce.disconnect()
+				except Exception:
+					pass
 
 	def enable_shadow_rdp(self, computer=None, args=None):
 		computer = args.computer if hasattr(args, 'computer') and args.computer else computer
@@ -3517,7 +3599,9 @@ class PowerView:
 		identity = self._resolve_host(computer)
 		if not identity:
 			logging.error(f"[Enable-ShadowRDP] Failed to resolve hostname {computer}")
+			return False
 
+		dce = None
 		try:
 			reg = RemoteOperations(self.conn)
 			dce = reg.connect(identity)
@@ -3528,6 +3612,12 @@ class PowerView:
 			else:
 				logging.error(f"[Enable-ShadowRDP] Failed to enable Shadow RDP on {computer}: {e}")
 			return False
+		finally:
+			if dce is not None:
+				try:
+					dce.disconnect()
+				except Exception:
+					pass
 
 		if succeed:
 			logging.info(f"[Enable-ShadowRDP] Shadow RDP enabled on {computer}")
@@ -3544,6 +3634,7 @@ class PowerView:
 			logging.error(f"[Disable-ShadowRDP] Failed to resolve hostname {computer}")
 			return False
 
+		dce = None
 		try:
 			reg = RemoteOperations(self.conn)
 			dce = reg.connect(identity)
@@ -3554,6 +3645,12 @@ class PowerView:
 			else:
 				logging.error(f"[Disable-ShadowRDP] Failed to disable Shadow RDP on {computer}: {e}")
 			return False
+		finally:
+			if dce is not None:
+				try:
+					dce.disconnect()
+				except Exception:
+					pass
 
 		if succeed:
 			logging.info(f"[Disable-ShadowRDP] Shadow RDP disabled on {computer}")
@@ -3589,7 +3686,10 @@ class PowerView:
 		logging.debug(f"[Enable-ADAccount] Identity {identity_san} found in domain")
 
 		if isinstance(identity_uac, list):
-			identity_uac = identity_uac[0]
+			identity_uac = identity_uac[0] if identity_uac else None
+		if identity_uac is None:
+			logging.error(f"[Enable-ADAccount] Account {identity_san} has no userAccountControl attribute")
+			return False
 		uac_val = int(identity_uac)
 
 		if not (uac_val & 0x00000002):
@@ -3639,7 +3739,10 @@ class PowerView:
 		logging.debug(f"[Disable-ADAccount] Identity {identity_san} found in domain")
 
 		if isinstance(identity_uac, list):
-			identity_uac = identity_uac[0]
+			identity_uac = identity_uac[0] if identity_uac else None
+		if identity_uac is None:
+			logging.error(f"[Disable-ADAccount] Account {identity_san} has no userAccountControl attribute")
+			return False
 		uac_val = int(identity_uac)
 
 		if uac_val & 0x00000002:
@@ -3667,8 +3770,11 @@ class PowerView:
 		port = args.port if hasattr(args, 'port') and args.port else port
 		
 		target = self._resolve_host(computer)
+		if not target:
+			logging.error(f"[Enable-EFSRPC] Failed to resolve hostname {computer}")
+			return False
 		
-		if computer.casefold() != target.casefold():
+		if computer and computer.casefold() != target.casefold():
 			logging.debug(f"[Enable-EFSRPC] Resolved hostname to IP: {target}")
 		
 		logging.debug(f"[Enable-EFSRPC] Connecting to {target}")
@@ -3715,6 +3821,9 @@ class PowerView:
 		if not self.use_kerberos:
 			logging.debug("[Add-DomainGPO] Resolving hostname to IP")
 			dc = host2ip(dc, self.nameserver, 3, True, use_system_ns=self.use_system_nameserver)
+		if not dc:
+			logging.error("[Add-DomainGPO] Failed to resolve domain controller address")
+			return False
 
 		share = "SYSVOL"
 		policy_path = "/%s/Policies/%s" % (
@@ -3750,8 +3859,11 @@ class PowerView:
 		except Exception as e:
 			logging.error("[Add-DomainGPO] Failed to write gpt.ini file in %s" % (policy_path))
 			return False
-
-		smbconn.closeFile(tid, fid)
+		finally:
+			try:
+				smbconn.closeFile(tid, fid)
+			except Exception:
+				pass
 		logging.info("[Add-DomainGPO] SYSVOL policy folder successfully created!")
 
 		dn = "CN=%s,%s" % (name, basedn)
@@ -3801,7 +3913,7 @@ class PowerView:
 			logging.error(f"[Add-DomainOU] DN {basedn} not found in domain")
 			return False
 
-		dn = "OU=%s,%s" % (identity, basedn)
+		dn = f"OU={escape_rdn(identity)},{basedn}"
 		logging.debug(f"[Add-DomainOU] OU distinguishedName: {dn}")
 		
 		ou_data = {
@@ -3833,7 +3945,7 @@ class PowerView:
 		identity = identity_values[0] if identity_values else None
 
 		# verify if the ou exists
-		targetobject = self.get_domainobject(identity=identity, searchbase=searchbase, properties=['distinguishedName'], sd_flag=sd_flag)
+		targetobject = self.get_domainobject(identity=identity, ldap_filter="(objectClass=organizationalUnit)", searchbase=searchbase, properties=['distinguishedName'], sd_flag=sd_flag)
 		if len(targetobject) > 1:
 			logging.error(f"[Remove-DomainOU] More than one object found")
 			return False
@@ -3880,8 +3992,10 @@ class PowerView:
 
 		if isinstance(gpo, list):
 			gpidentity = gpo[0]["attributes"]["distinguishedName"]
+			gpo_guid = gpo[0]["attributes"].get("name") or guid
 		else:
 			gpidentity = gpo["attributes"]["distinguishedName"]
+			gpo_guid = gpo["attributes"].get("name") or guid
 
 		logging.debug(f"[Remove-GPLink] Found GPO with GUID {gpidentity}")
 
@@ -3919,7 +4033,8 @@ class PowerView:
 		new_gplink = ""
 		gplinks = re.findall(pattern, targetidentity_gplink)
 		for link in gplinks:
-			if guid.lower() not in link.lower():
+			link_lower = link.lower()
+			if gpidentity.lower() not in link_lower and gpo_guid.lower() not in link_lower:
 				new_gplink += "[%s]" % (link)
 		
 		if new_gplink:
@@ -4046,8 +4161,8 @@ class PowerView:
 		if not rights:
 			if args and hasattr(args, 'rights') and args.rights:
 				rights = args.rights
-		else:
-			rights = 'all'
+			else:
+				rights = 'all'
 
 		principal_identity = self.get_domainobject(identity=principalidentity, properties=[
 			'objectSid',
@@ -4075,7 +4190,7 @@ class PowerView:
 			logging.error("[Add-DomainCATemplateAcl] Multiple templates found")
 			return
 
-		logging.debug(f"[Add-DomainCATemplateAcle] Template {name} exists")
+		logging.debug(f"[Add-DomainCATemplateAcl] Template {name} exists")
 
 		username = self.whoami.split('\\')[1] if "\\" in self.whoami else self.whoami
 		entries = self.get_domainobject(identity=username, properties=['objectSid'])
@@ -4090,7 +4205,7 @@ class PowerView:
 		if not current_user_sid:
 			logging.error(f"[Add-DomainCATemplateAcl] Current user {username} has no objectSid")
 			return False
-		template_parser = PARSE_TEMPLATE(template[0],current_user_sid=current_user_sid,ldap_session = self.ldap_session)
+		template_parser = PARSE_TEMPLATE(template[0].get('attributes', {}), current_user_sid=current_user_sid, ldap_session=self.ldap_session)
 		secDesc = template_parser.modify_dacl(principal_identity[0].get('attributes').get('objectSid'), rights)
 		succeed = self.set_domainobject(  
 								name,
@@ -4098,7 +4213,7 @@ class PowerView:
 										'attribute': 'nTSecurityDescriptor',
 										'value': [secDesc]
 									},
-								searchbase=f"CN=Certificate Templates,CN=Public Key Services,CN=Services,CN=Configuration,{self.root_dn}",
+								searchbase=f"CN=Certificate Templates,CN=Public Key Services,CN=Services,{self.configuration_dn}",
 								sd_flag = 0x04
 							  )
 		if succeed:
@@ -4119,12 +4234,12 @@ class PowerView:
 		ex_templates = ca_fetch.get_certificate_templates(identity=name)
 		if len(ex_templates) > 0:
 			logging.error(f"[Add-DomainCATemplate] Template {name} already exists")
-			return
+			return False
 
-		if args.duplicate:
+		duplicate = getattr(args, 'duplicate', None)
+		if duplicate:
 			# query for other cert template
-			identity = args.duplicate
-			entries = ca_fetch.get_certificate_templates(identity=identity, properties=['*'])
+			entries = ca_fetch.get_certificate_templates(identity=duplicate, properties=['*'])
 			if len(entries) > 1:
 				logging.error("[Add-DomainCATemplate] More than one certificate templates found")
 				return False
@@ -4132,26 +4247,31 @@ class PowerView:
 				logging.error("[Add-DomainCATemplate] No certificate template found")
 				return False
 
-			logging.info(f"[Add-DomainCATemplate] Duplicating existing template {args.duplicate} properties")
+			src_attrs = entries[0].get('attributes', {})
+			def _int_attr(attr_name, default):
+				val = src_attrs.get(attr_name)
+				return int(val) if val is not None else default
+
+			logging.info(f"[Add-DomainCATemplate] Duplicating existing template {duplicate} properties")
 			default_template = {
 				'DisplayName': displayname,
 				'name': name,
-				'msPKI-Certificate-Name-Flag' : int(entries[0].get('attributes').get('msPKI-Certificate-Name-Flag')) if entries[0].get('attributes').get('msPKI-Certificate-Name-Flag') else 1,
-				'msPKI-Enrollment-Flag': int(entries[0].get('attributes').get('msPKI-Enrollment-Flag')) if entries[0].get('attributes').get('msPKI-Enrollment-Flag') else 41,
-				'revision': int(entries[0].get('attributes').get('revision')) if entries[0].get('attributes').get('revision') else 3,
-				'pKIDefaultKeySpec': int(entries[0].get('attributes').get('pKIDefaultKeySpec')) if entries[0].get('attributes').get('pKIDefaultKeySpec') else 1,
-				'msPKI-RA-Signature': int(entries[0].get('attributes').get('msPKI-RA-Signature')) if entries[0].get('attributes').get('msPKI-RA-Signature') else 0,
-				'pKIMaxIssuingDepth': int(entries[0].get('attributes').get('pKIMaxIssuingDepth')) if entries[0].get('attributes').get('pKIMaxIssuingDepth') else 0,
-				'msPKI-Template-Schema-Version': int(entries[0].get('attributes').get('msPKI-Template-Schema-Version')) if entries[0].get('attributes').get('msPKI-Template-Schema-Version') else 1,
-				'msPKI-Template-Minor-Revision': int(entries[0].get('attributes').get('msPKI-Template-Minor-Revision')) if entries[0].get('attributes').get('msPKI-Template-Minor-Revision') else 1,
-				'msPKI-Private-Key-Flag': int(entries[0].get('attributes').get('msPKI-Private-Key-Flag')) if entries[0].get('attributes').get('msPKI-Private-Key-Flag') else 16842768,
-				'msPKI-Minimal-Key-Size': int(entries[0].get('attributes').get('msPKI-Minimal-Key-Size')) if entries[0].get('attributes').get('msPKI-Minimal-Key-Size') else 2048,
-				"pKICriticalExtensions": entries[0].get('attributes').get('pKICriticalExtensions') if entries[0].get('attributes').get('pKICriticalExtensions') else ["2.5.29.19", "2.5.29.15"],
-				"pKIExtendedKeyUsage": entries[0].get('attributes').get('pKIExtendedKeyUsage') if entries[0].get('attributes').get('pKIExtendedKeyUsage') else ["1.3.6.1.4.1.311.10.3.4","1.3.6.1.5.5.7.3.4","1.3.6.1.5.5.7.3.2"],
-				'nTSecurityDescriptor': entries[0].get('attributes').get('nTSecurityDescriptor'),
-				"pKIExpirationPeriod": entries[0].get('attributes').get('pKIExpirationPeriod'),
-				"pKIOverlapPeriod": entries[0].get('attributes').get('pKIOverlapPeriod'),
-				"pKIDefaultCSPs": entries[0].get('attributes').get('pKIDefaultCSPs') if entries[0].get('attributes').get('pKIDefaultCSPs') else b"1,Microsoft Enhanced Cryptographic Provider v1.0",
+				'msPKI-Certificate-Name-Flag': _int_attr('msPKI-Certificate-Name-Flag', 1),
+				'msPKI-Enrollment-Flag': _int_attr('msPKI-Enrollment-Flag', 41),
+				'revision': _int_attr('revision', 3),
+				'pKIDefaultKeySpec': _int_attr('pKIDefaultKeySpec', 1),
+				'msPKI-RA-Signature': _int_attr('msPKI-RA-Signature', 0),
+				'pKIMaxIssuingDepth': _int_attr('pKIMaxIssuingDepth', 0),
+				'msPKI-Template-Schema-Version': _int_attr('msPKI-Template-Schema-Version', 1),
+				'msPKI-Template-Minor-Revision': _int_attr('msPKI-Template-Minor-Revision', 1),
+				'msPKI-Private-Key-Flag': _int_attr('msPKI-Private-Key-Flag', 16842768),
+				'msPKI-Minimal-Key-Size': _int_attr('msPKI-Minimal-Key-Size', 2048),
+				"pKICriticalExtensions": src_attrs.get('pKICriticalExtensions') or ["2.5.29.19", "2.5.29.15"],
+				"pKIExtendedKeyUsage": src_attrs.get('pKIExtendedKeyUsage') or ["1.3.6.1.4.1.311.10.3.4", "1.3.6.1.5.5.7.3.4", "1.3.6.1.5.5.7.3.2"],
+				'nTSecurityDescriptor': src_attrs.get('nTSecurityDescriptor'),
+				"pKIExpirationPeriod": src_attrs.get('pKIExpirationPeriod'),
+				"pKIOverlapPeriod": src_attrs.get('pKIOverlapPeriod'),
+				"pKIDefaultCSPs": src_attrs.get('pKIDefaultCSPs') or b"1,Microsoft Enhanced Cryptographic Provider v1.0",
 			}
 		else:
 			default_template = {
@@ -4175,7 +4295,7 @@ class PowerView:
 				],
 				"pKIExpirationPeriod": b"\x00@\x1e\xa4\xe8e\xfa\xff",
 				"pKIOverlapPeriod": b"\x00\x80\xa6\n\xff\xde\xff\xff",
-				"pKIDefaultCSPs": b"1,M#icrosoft Enhanced Cryptographic Provider v1.0",
+				"pKIDefaultCSPs": b"1,Microsoft Enhanced Cryptographic Provider v1.0",
 			}
 
 		# create certiciate template
@@ -4202,9 +4322,10 @@ class PowerView:
 			logging.error(f"[Add-DomainCATemplate] Error adding new template OID ({self.ldap_session.result['description']})")
 			return False
 
+		default_template['msPKI-Cert-Template-OID'] = template_oid
 		logging.info(f"[Add-DomainCATemplate] Added new template OID {template_oid}")
 
-		template_base = f"CN={name},CN=Certificate Templates,CN=Public Key Services,CN=Services,CN=Configuration,{self.root_dn}"
+		template_base = f"CN={escape_rdn(name)},CN=Certificate Templates,CN=Public Key Services,CN=Services,{self.configuration_dn}"
 		self.ldap_session.add(template_base, ['top','pKICertificateTemplate'], default_template)
 		if self.ldap_session.result['result'] == 0:
 			logging.info(f"[Add-DomainCATemplate] Added new certificate template {name}")
@@ -4213,7 +4334,7 @@ class PowerView:
 			return False
 
 		# set acl for the template
-		if not args.duplicate:
+		if not duplicate:
 			cur_user = self.whoami.split('\\')[1] if "\\" in self.whoami else self.whoami
 			logging.debug("[Add-DomainCATemplate] Modifying template ACL for current user")
 			if not self.add_domaincatemplateacl(name,cur_user,ca_fetch=ca_fetch):
@@ -4221,11 +4342,15 @@ class PowerView:
 
 		# issue certificate
 		cas = ca_fetch.fetch_enrollment_services()
+		if not cas:
+			logging.warning("[Add-DomainCATemplate] Template created, but no CAs found to issue it")
+			return True
+		succeed = True
 		for ca in cas:
 			ca_dn = ca.get('attributes').get('distinguishedName')
 			ca_name = ca.get('attributes').get('name')
 			logging.debug(f"[Add-DomainCATemplate] Issuing certificate template to {ca_name}")
-			succeed = self.set_domainobject(
+			issued = self.set_domainobject(
 						ca_name,
 						append={
 							'attribute': 'certificateTemplates',
@@ -4234,21 +4359,26 @@ class PowerView:
 						searchbase = ca_dn
 					)
 
-			if succeed:
+			if issued:
 				logging.info(f"[Add-DomainCATemplate] Template {name} issued!")
 			else:
 				logging.error("[Add-DomainCATemplate] Failed to issue template")
+				succeed = False
 
 		return succeed
 
-	def get_domaincatemplate(self, args=None, properties=[], identity=None, vulnerable=False, searchbase=None, resolve_sids=False, no_cache=False, no_vuln_check=False, raw=False):
+	def get_domaincatemplate(self, args=None, properties=None, identity=None, vulnerable=False, searchbase=None, resolve_sids=False, no_cache=False, no_vuln_check=False, raw=False):
+		sid_cache = {}
+		def _resolve_sid(sid):
+			if sid not in sid_cache:
+				sid_cache[sid] = self.convertfrom_sid(sid)
+			return sid_cache[sid]
+
 		def list_sids(sids: List[str], resolve=True):
-			sids_mapping = list(
-				map(
-					lambda sid: "'%s'" % (self.convertfrom_sid(sid) if resolve else sid),
-					sids,
-				)
-			)
+			sids_mapping = [
+				"'%s'" % (_resolve_sid(sid) if resolve else sid)
+				for sid in sids
+			]
 			if len(sids_mapping) == 1:
 				return sids_mapping[0]
 
@@ -4279,7 +4409,7 @@ class PowerView:
 			identity = args.identity
 
 		if not searchbase:
-			searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else f"CN=Certificate Templates,CN=Public Key Services,CN=Services,CN=Configuration,{self.root_dn}"
+			searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else f"CN=Certificate Templates,CN=Public Key Services,CN=Services,{self.configuration_dn}"
 		no_cache = args.no_cache if hasattr(args, 'no_cache') and args.no_cache else no_cache
 		no_vuln_check = args.no_vuln_check if hasattr(args, 'no_vuln_check') and args.no_vuln_check else no_vuln_check
 		raw = args.raw if hasattr(args, 'raw') and args.raw else raw
@@ -4288,7 +4418,7 @@ class PowerView:
 		args_vulnerable = args.vulnerable if hasattr(args, 'vulnerable') and args.vulnerable else vulnerable
 
 		entries = []
-		template_guids = []
+		template_guids = set()
 		ca_fetch = CAEnum(self)
 
 		templates = ca_fetch.get_certificate_templates(
@@ -4357,21 +4487,25 @@ class PowerView:
 			for template_name in published:
 				publishers.setdefault(str(template_name).lower(), []).append(ca_name)
 
-		oids = ca_fetch.get_issuance_policies(no_cache=no_cache, no_vuln_check=no_vuln_check, raw=raw)
+		oids = ca_fetch.get_issuance_policies(no_cache=no_cache, no_vuln_check=no_vuln_check, raw=raw) or []
+		oid_to_group = {}
+		for oid in oids:
+			oattrs = oid.get("attributes", {})
+			oid_val = oattrs.get("msPKI-Cert-Template-OID")
+			if oid_val:
+				oid_to_group[oid_val] = oattrs.get("msDS-OIDToGroupLink")
+
 		for template in templates:
-			vulnerable = False
 			vulns = {}
 			list_vuln = []
 
 			# avoid dupes
-			if template.get("attributes").get("objectGUID") in template_guids:
+			t_guid = template.get("attributes", {}).get("objectGUID")
+			if t_guid in template_guids:
 				continue
-			else:
-				template_guids.append(template.get("attributes").get("objectGUID"))
+			template_guids.add(t_guid)
 
-			# Oid
-			object_id = template.get("attributes").get("objectGUID").lstrip("{").rstrip("}")
-			issuance_policies = template.get("attributes").get("msPKI-Certificate-Policy")
+			issuance_policies = template.get("attributes", {}).get("msPKI-Certificate-Policy")
 
 			if not isinstance(issuance_policies, list):
 				if issuance_policies is None:
@@ -4380,10 +4514,9 @@ class PowerView:
 					issuance_policies = [issuance_policies]
 
 			linked_group = None
-			for oid in oids:
-				if oid.get("attributes").get("msPKI-Cert-Template-OID") in issuance_policies:
-					linked_group = oid.get("attributes").get("msDS-OIDToGroupLink")
-
+			for policy_oid in issuance_policies:
+				if policy_oid in oid_to_group:
+					linked_group = oid_to_group[policy_oid]
 
 			template_ops = PARSE_TEMPLATE(template.get("attributes"), current_user_sid=current_user_sid, linked_group=linked_group, ldap_session=self.ldap_session, user_sids=cross_trust_user_sids)
 			parsed_dacl = template_ops.parse_dacl()
@@ -4399,51 +4532,28 @@ class PowerView:
 			vulns = template_ops.check_vulnerable_template() if assessment_available else {}
 
 			if resolve_sids:
-				template_owner = self.convertfrom_sid(template_ops.get_owner_sid())
+				if template_owner:
+					template_owner = _resolve_sid(template_owner)
 
-				for i in range(len(parsed_dacl['Extended Rights'])):
-					try:
-						parsed_dacl['Extended Rights'][i] = self.convertfrom_sid(parsed_dacl['Extended Rights'][i])
-					except:
-						pass
+				for dacl_key in ('Extended Rights', 'Enrollment Rights', 'Write Owner', 'Write Dacl', 'Write Property'):
+					bucket = parsed_dacl.get(dacl_key, [])
+					for idx in range(len(bucket)):
+						try:
+							bucket[idx] = _resolve_sid(bucket[idx])
+						except Exception:
+							pass
 
-				for i in range(len(parsed_dacl['Enrollment Rights'])):
-					try:
-						parsed_dacl['Enrollment Rights'][i] = self.convertfrom_sid(parsed_dacl['Enrollment Rights'][i])
-					except:
-						pass
-
-				for k in range(len(parsed_dacl['Write Owner'])):
-					try:
-						parsed_dacl['Write Owner'][k] = self.convertfrom_sid(parsed_dacl['Write Owner'][k])
-					except:
-						pass
-
-				for j in range(len(parsed_dacl['Write Dacl'])):
-					try:
-						parsed_dacl['Write Dacl'][j] = self.convertfrom_sid(parsed_dacl['Write Dacl'][j])
-					except:
-						pass
-
-				for y in range(len(parsed_dacl['Write Property'])):
-					try:
-						parsed_dacl['Write Property'][y] = self.convertfrom_sid(parsed_dacl['Write Property'][y])
-					except:
-						pass
-
-				for y in vulns.keys():
-					try:
-						list_vuln.append(y+" - "+list_sids(vulns[y]))
-					except:
-						list_vuln.append(vulns[y])
-
-			# Resolve Vulnerable (Without resolvesids)
-			if not resolve_sids:
-				for y in vulns.keys():
-					if isinstance(vulns[y], list) and vulns[y]:
-						list_vuln.append(y+" - "+list_sids(vulns[y], resolve=False))
+				for y, val in vulns.items():
+					if isinstance(val, list) and val:
+						list_vuln.append(f"{y} - {list_sids(val, resolve=True)}")
 					else:
-						list_vuln.append(f"{y} - {vulns[y]}" if vulns[y] else y)
+						list_vuln.append(f"{y} - {val}" if val else y)
+			else:
+				for y, val in vulns.items():
+					if isinstance(val, list) and val:
+						list_vuln.append(f"{y} - {list_sids(val, resolve=False)}")
+					else:
+						list_vuln.append(f"{y} - {val}" if val else y)
 
 			e = modify_entry(template,
 							 new_attributes={

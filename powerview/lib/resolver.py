@@ -18,10 +18,9 @@ from powerview.utils.constants import (
 	FOREST_TRUST_INFO,
 	switcher_dsa_delegated_msa_state
 )
-from powerview.modules.ldapattack import (
-	RBCD
-)
 from powerview.utils.helpers import filetime_to_str
+
+_REVERSE_UAC = {value: key for key, value in UAC_DICT.items()}
 
 class UAC:
 	@staticmethod
@@ -47,15 +46,15 @@ class UAC:
 		return flags
 
 	@staticmethod
-	def parse_uac_namestrings_to_value(uac_names, type=list):
+	def parse_uac_namestrings_to_value(uac_names, return_type=list):
 		"""Convert UAC flag names to numeric value
 		Args:
 			uac_names (str): UAC flag names
 		Returns:
-			int: Combined UAC numeric value
+			int or list[int]: Combined UAC numeric value
 		"""
 		if not uac_names:
-			return 0
+			return [0] if return_type is list else 0
 		if isinstance(uac_names, str):
 			names = [name.strip() for name in uac_names.split(",")]
 		elif isinstance(uac_names, list):
@@ -64,20 +63,18 @@ class UAC:
 			raise TypeError("uac_names must be a string or a list")
 
 		uac_value = 0
-		reverse_uac = {value: key for key, value in UAC_DICT.items()}
 
 		for name in names:
-			if name in reverse_uac:
-				uac_value |= reverse_uac[name]
+			if name in _REVERSE_UAC:
+				uac_value |= _REVERSE_UAC[name]
 			else:
 				raise ValueError(f"Invalid UAC name: {name}")
-		
-		if type == list:
+
+		if return_type is list:
 			return [uac_value]
-		elif type == int:
+		if return_type is int:
 			return int(uac_value)
-		else:
-			return uac_value
+		return uac_value
 
 class ENCRYPTION_TYPE:
 	@staticmethod
@@ -106,7 +103,7 @@ class LDAP:
 	def resolve_pKIExpirationPeriod(data):
 		try:
 			return filetime_to_str(data)
-		except Exception as e:
+		except Exception:
 			return data
 
 	@staticmethod
@@ -122,7 +119,7 @@ class LDAP:
 	def resolve_pKIOverlapPeriod(data):
 		try:
 			return filetime_to_str(data)
-		except Exception as e:
+		except Exception:
 			return data
 
 	@staticmethod
@@ -140,8 +137,9 @@ class LDAP:
 	def resolve_msDSAllowedToActOnBehalfOfOtherIdentity(data):
 		sids = []
 		sd = SR_SECURITY_DESCRIPTOR(data=data)
-		if len(sd['Dacl'].aces) > 0:
-			for ace in sd['Dacl'].aces:
+		dacl = sd['Dacl']
+		if dacl and hasattr(dacl, 'aces') and len(dacl.aces) > 0:
+			for ace in dacl.aces:
 				sids.append(ace['Ace']['Sid'].formatCanonical())
 			return sids
 		else:
@@ -194,30 +192,42 @@ class LDAP:
 			
 		uac_value = 0
 		names = [name.strip() for name in uac_names.split(delimiter)]
-		
-		# Create reverse mapping of name->value
-		reverse_uac = {value: key for key, value in UAC_DICT.items()}
-		
+
 		for name in names:
-			if name in reverse_uac:
-				uac_value |= reverse_uac[name]
-				
+			if name in _REVERSE_UAC:
+				uac_value |= _REVERSE_UAC[name]
+
 		return uac_value
 
 	@staticmethod
 	def ldap2datetime(ts):
 		if isinstance(ts, datetime.datetime):
 			return ts
-		else:
-			ts = int(ts)
-			dt = datetime.datetime(1601, 1, 1) + datetime.timedelta(seconds=ts / 10000000)
-		#return datetime.datetime(1601, 1, 1) + datetime.timedelta(seconds=ts/10000000)
+		ts_int = int(ts)
+		if ts_int >= 9223372036854775807:
+			return "Never"
+		seconds, rem = divmod(ts_int, 10_000_000)
+		microseconds = rem // 10
+		try:
+			dt = datetime.datetime(1601, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(seconds=seconds, microseconds=microseconds)
+		except OverflowError:
+			return "Never"
 		return f"{dt.strftime('%d/%m/%Y %H:%M:%S')} ({LDAP.human_readable_time_diff(dt)})"
 
 	@staticmethod
-	def human_readable_time_diff(past_date):
-		now = datetime.datetime.now(past_date.tzinfo)
-		diff = relativedelta(now, past_date)
+	def human_readable_time_diff(target_date):
+		now = datetime.datetime.now(target_date.tzinfo)
+		if target_date > now:
+			diff = relativedelta(target_date, now)
+			if diff.years > 0:
+				return f"in {diff.years} year{'s' if diff.years > 1 else ''}, {diff.months} month{'s' if diff.months > 1 else ''}"
+			if diff.months > 0:
+				return f"in {diff.months} month{'s' if diff.months > 1 else ''}, {diff.days} day{'s' if diff.days > 1 else ''}"
+			if diff.days > 0:
+				return f"in {diff.days} day{'s' if diff.days > 1 else ''}"
+			return "today"
+
+		diff = relativedelta(now, target_date)
 
 		if diff.years > 0:
 			return f"{diff.years} year{'s' if diff.years > 1 else ''}, {diff.months} month{'s' if diff.months > 1 else ''} ago"
@@ -226,7 +236,7 @@ class LDAP:
 		elif diff.days > 0:
 			return f"{diff.days} day{'s' if diff.days > 1 else ''} ago"
 		else:
-			return f"today"
+			return "today"
 
 	@staticmethod
 	def resolve_generalized_time(ldap_time):
@@ -235,8 +245,15 @@ class LDAP:
 		else:
 			if isinstance(ldap_time, bytes):
 				ldap_time = ldap_time.decode()
-			dt = datetime.datetime.strptime(ldap_time, "%Y%m%d%H%M%S.%fZ")
-		
+			for fmt in ("%Y%m%d%H%M%S.%fZ", "%Y%m%d%H%M%SZ"):
+				try:
+					dt = datetime.datetime.strptime(ldap_time, fmt).replace(tzinfo=datetime.timezone.utc)
+					break
+				except ValueError:
+					continue
+			else:
+				return ldap_time
+
 		return f"{dt.strftime('%d/%m/%Y %H:%M:%S')} ({LDAP.human_readable_time_diff(dt)})"
 
 	@staticmethod
@@ -257,27 +274,26 @@ class LDAP:
 
 	@staticmethod
 	def resolve_pwdProperties(flag):
-		prop =  PWD_FLAGS.get(int(flag))
-		return f"({flag.decode()}) {prop}" if prop else flag
+		raw_text = flag.decode() if isinstance(flag, bytes) else str(flag)
+		try:
+			val = int(raw_text)
+		except (ValueError, TypeError):
+			return flag
+		props = [name for bit, name in PWD_FLAGS.items() if val & bit]
+		return f"({val}) {', '.join(props)}" if props else raw_text
 
 class TRUST:
 	@staticmethod
 	def resolve_trustDirection(flag):
 		flag = int(flag)
-		types = []
-		for bit, name in switcher_trustDirection.items():
-			if flag & bit:
-				types.append(name)
-		return types
+		name = switcher_trustDirection.get(flag)
+		return [name] if name else []
 
 	@staticmethod
 	def resolve_trustType(flag):
 		flag = int(flag)
-		types = []
-		for bit, name in switcher_trustType.items():
-			if flag & bit:
-				types.append(name)
-		return types
+		name = switcher_trustType.get(flag)
+		return [name] if name else []
 
 	@staticmethod
 	def resolve_trustAttributes(flag):

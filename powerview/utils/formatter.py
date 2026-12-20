@@ -1,13 +1,7 @@
 #!/usr/bin/env python3
 from powerview.utils.colors import bcolors
-from powerview.lib.resolver import (
-    UAC,
-    ENCRYPTION_TYPE,
-    LDAP
-)
-from powerview import PowerView as PV
 from powerview.utils.logging import LOG
-from powerview.utils.helpers import IDict, strip_ansi, convert_to_json_serializable
+from powerview.utils.helpers import strip_ansi, convert_to_json_serializable
 from powerview.utils.constants import TABLE_FMT_MAP
 
 import ldap3
@@ -31,7 +25,7 @@ class FORMATTER:
             'wrap_length': 100,            # Text wrap length for large values
             'attr_spacing': 28,            # Default attribute name spacing
             'max_entries': 1000,           # Maximum entries before pagination
-            'date_format': '%m/%d/%Y %H:%M:%S %p',  # Format for datetime values
+            'date_format': '%m/%d/%Y %I:%M:%S %p',  # Format for datetime values
             'binary_format': 'base64',     # Format for binary data (base64, hex)
             'padding': 5,                  # Extra padding for attribute names
             'nested_indent': 3,            # Indentation for nested values
@@ -150,7 +144,7 @@ class FORMATTER:
                 numalign="left" if not align else align,
                 tablefmt=table_format
             )
-        if self.args.outfile:
+        if getattr(self.args, "outfile", None):
             LOG.write_to_file(self.args.outfile, table_res)
         print(table_res)
         print()
@@ -189,7 +183,6 @@ class FORMATTER:
         flag was written.
         """
         lookup = {str(key).casefold(): key for key in attributes.keys()}
-        source = IDict(attributes)
         projected = {}
         for name in names:
             actual = lookup.get(str(name).casefold())
@@ -197,7 +190,7 @@ class FORMATTER:
                 continue
             # The key lookup above distinguishes a missing attribute from an
             # explicitly null value. Preserve the latter as JSON null.
-            projected[actual] = source.get(name)
+            projected[actual] = attributes[actual]
         return projected
 
     def _project_entry(self, entry, names):
@@ -259,7 +252,10 @@ class FORMATTER:
         logging.warning("Unserializable value of type %s in JSON output", type(obj).__name__)
         return str(obj)
 
-    WHERE_PATTERN = ' con | cont | conta | contai | contain | contains | eq | equ | equa | equal | match | mat | matc | not | != |!=| = |=C|=D'
+    WHERE_PATTERN = re.compile(
+        r' (?:contains|contain|contai|conta|cont|con|equal|equa|equ|eq|match|matc|mat|not) | != |!=| = |='
+        , re.IGNORECASE
+    )
 
     def _emit(self, line=""):
         if getattr(self.args, "outfile", None):
@@ -304,6 +300,8 @@ class FORMATTER:
         return max((len(str(key)) for key in keys), default=0) + self.config['padding']
 
     def _format_item(self, item):
+        if item is None:
+            return ""
         if isinstance(item, datetime.datetime):
             return item.strftime(self.config['date_format'])
         if isinstance(item, bytes):
@@ -427,7 +425,7 @@ class FORMATTER:
         properties = getattr(self.args, "properties", None)
         if isinstance(select, list):
             headers = select
-        elif properties and properties != ldap3.ALL_ATTRIBUTES:
+        elif properties and properties != ldap3.ALL_ATTRIBUTES and properties != [ldap3.ALL_ATTRIBUTES]:
             headers = properties
         else:
             headers = list(dict.fromkeys(key for record, _ in records for key in record.keys()))
@@ -479,12 +477,13 @@ class FORMATTER:
         return found and test([item.casefold() for item in self._text_items(value)])
 
     def alter_entries(self, entries, cond):
-        try:
-            left, right = re.split(self.WHERE_PATTERN, cond, maxsplit=1, flags=re.IGNORECASE)
-            operator = re.search(self.WHERE_PATTERN, cond, re.IGNORECASE).group(0)
-        except (ValueError, AttributeError):
+        match = self.WHERE_PATTERN.search(cond)
+        if not match:
             logging.error('Where argument format error. (e.g. "samaccountname contains admin")')
             return
+        left = cond[:match.start()]
+        right = cond[match.end():]
+        operator = match.group(0)
         left = left.strip("'").strip('"').strip()
         right = right.strip("'").strip('"').strip()
         test = self._where_test(operator, right)
@@ -528,8 +527,6 @@ class FORMATTER:
     @staticmethod
     def format_pool_stats(stats):
         """Format connection pool statistics in a readable format."""
-        import time
-        
         print(f"\n{bcolors.BOLD}{bcolors.OKBLUE}Connection Pool Statistics{bcolors.ENDC}")
         print("=" * 50)
         

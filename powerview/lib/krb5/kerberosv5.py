@@ -21,19 +21,18 @@ import struct
 from pyasn1.codec.der import decoder, encoder
 from pyasn1.error import PyAsn1Error
 from pyasn1.type.univ import noValue
-from six import b
 from binascii import unhexlify, hexlify
 
 from impacket.krb5.asn1 import AS_REQ, AP_REQ, TGS_REQ, KERB_PA_PAC_REQUEST, KRB_ERROR, PA_ENC_TS_ENC, AS_REP, TGS_REP, \
     EncryptedData, Authenticator, EncASRepPart, EncTGSRepPart, seq_set, seq_set_iter, KERB_ERROR_DATA, METHOD_DATA, \
-    ETYPE_INFO2, ETYPE_INFO, AP_REP, EncAPRepPart, KERB_SUPERSEDED_BY_USER
+    ETYPE_INFO2, ETYPE_INFO, KERB_SUPERSEDED_BY_USER
 from impacket.krb5.types import KerberosTime, Principal, Ticket
 from impacket.krb5.gssapi import CheckSumField, GSS_C_DCE_STYLE, GSS_C_MUTUAL_FLAG, GSS_C_REPLAY_FLAG, \
     GSS_C_SEQUENCE_FLAG, GSS_C_CONF_FLAG, GSS_C_INTEG_FLAG
 from impacket.krb5 import constants
 from impacket.krb5.crypto import Key, _enctype_table, InvalidChecksum
 from impacket.smbconnection import SessionError
-from impacket.spnego import SPNEGO_NegTokenInit, TypesMech, SPNEGO_NegTokenResp, ASN1_OID, asn1encode, ASN1_AID
+from impacket.spnego import SPNEGO_NegTokenInit, TypesMech, ASN1_OID, asn1encode, ASN1_AID
 from impacket.krb5.gssapi import KRB5_AP_REQ
 from impacket import nt_errors, LOG
 from impacket.krb5.ccache import CCache
@@ -45,33 +44,41 @@ except NotImplementedError:
     rand = random
     pass
 
+def _recv_exact(sock, length):
+    buf = bytearray()
+    while len(buf) < length:
+        chunk = sock.recv(length - len(buf))
+        if not chunk:
+            raise ConnectionError("Connection closed by KDC before receiving full response")
+        buf.extend(chunk)
+    return bytes(buf)
+
 def sendReceive(data, host, kdcHost):
     if kdcHost is None:
         targetHost = host
     else:
         targetHost = kdcHost
 
-    messageLen = struct.pack('!i', len(data))
+    messageLen = struct.pack('!I', len(data))
 
     LOG.debug('Trying to connect to KDC at %s' % targetHost)
     try:
         af, socktype, proto, canonname, sa = socket.getaddrinfo(targetHost, 88, 0, socket.SOCK_STREAM)[0]
         s = socket.socket(af, socktype, proto)
+        s.settimeout(30)
         s.connect(sa)
     except socket.error as e:
         raise socket.error("Connection error (%s:%s)" % (targetHost, 88), e)
 
-    s.sendall(messageLen + data)
+    with s:
+        s.sendall(messageLen + data)
 
-    recvDataLen = struct.unpack('!i', s.recv(4))[0]
-
-    r = s.recv(recvDataLen)
-    while len(r) < recvDataLen:
-        r += s.recv(recvDataLen-len(r))
+        recvDataLen = struct.unpack('!I', _recv_exact(s, 4))[0]
+        r = _recv_exact(s, recvDataLen)
 
     try:
         krbError = KerberosError(packet = decoder.decode(r, asn1Spec = KRB_ERROR())[0])
-    except:
+    except Exception:
         return r
 
     if krbError.getErrorCode() != constants.ErrorCodes.KDC_ERR_PREAUTH_REQUIRED.value:
@@ -85,17 +92,17 @@ def getKerberosTGT(clientName, password, domain, lmhash, nthash, aesKey='', kdcH
     if isinstance(lmhash, str):
         try:
             lmhash = unhexlify(lmhash)
-        except TypeError:
+        except (TypeError, ValueError):
             pass
     if isinstance(nthash, str):
         try:
             nthash = unhexlify(nthash)
-        except TypeError:
+        except (TypeError, ValueError):
             pass
     if isinstance(aesKey, str):
         try:
             aesKey = unhexlify(aesKey)
-        except TypeError:
+        except (TypeError, ValueError):
             pass
 
     asReq = AS_REQ()
@@ -131,7 +138,7 @@ def getKerberosTGT(clientName, password, domain, lmhash, nthash, aesKey='', kdcH
 
     reqBody['realm'] = domain
 
-    now = datetime.datetime.utcnow() + datetime.timedelta(days=1)
+    now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)
     reqBody['till'] = KerberosTime.to_asn1(now)
     reqBody['rtime'] = KerberosTime.to_asn1(now)
     reqBody['nonce'] =  rand.getrandbits(31)
@@ -184,7 +191,7 @@ def getKerberosTGT(clientName, password, domain, lmhash, nthash, aesKey='', kdcH
     preAuth = True
     try:
         asRep = decoder.decode(r, asn1Spec = KRB_ERROR())[0]
-    except:
+    except Exception:
         # Most of the times we shouldn't be here, is this a TGT?
         asRep = decoder.decode(r, asn1Spec=AS_REP())[0]
         # Yes
@@ -212,7 +219,7 @@ def getKerberosTGT(clientName, password, domain, lmhash, nthash, aesKey='', kdcH
                 except PyAsn1Error:
                     salt = ''
 
-                encryptionTypesData[etype2['etype']] = b(salt)
+                encryptionTypesData[etype2['etype']] = salt.encode('latin-1')
         elif method['padata-type'] == constants.PreAuthenticationDataTypes.PA_ETYPE_INFO.value:
             etypes = decoder.decode(method['padata-value'], asn1Spec = ETYPE_INFO())[0]
             for etype in etypes:
@@ -224,11 +231,14 @@ def getKerberosTGT(clientName, password, domain, lmhash, nthash, aesKey='', kdcH
                 except PyAsn1Error:
                     salt = ''
 
-                encryptionTypesData[etype['etype']] = b(salt)
+                encryptionTypesData[etype['etype']] = salt.encode('latin-1')
 
     enctype = supportedCiphers[0]
 
     cipher = _enctype_table[enctype]
+
+    if preAuth is True and enctype not in encryptionTypesData:
+        raise Exception('No Encryption Data Available!')
 
     # Pass the hash/aes key :P
     if nthash != b'' and (isinstance(nthash, bytes) and nthash != b''):
@@ -239,13 +249,10 @@ def getKerberosTGT(clientName, password, domain, lmhash, nthash, aesKey='', kdcH
         key = cipher.string_to_key(password, encryptionTypesData[enctype], None)
 
     if preAuth is True:
-        if enctype in encryptionTypesData is False:
-            raise Exception('No Encryption Data Available!')
-
         # Let's build the timestamp
         timeStamp = PA_ENC_TS_ENC()
 
-        now = datetime.datetime.utcnow()
+        now = datetime.datetime.now(datetime.timezone.utc)
         timeStamp['patimestamp'] = KerberosTime.to_asn1(now)
         timeStamp['pausec'] = now.microsecond
 
@@ -291,7 +298,7 @@ def getKerberosTGT(clientName, password, domain, lmhash, nthash, aesKey='', kdcH
 
         reqBody['realm'] =  domain
 
-        now = datetime.datetime.utcnow() + datetime.timedelta(days=1)
+        now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)
         reqBody['till'] = KerberosTime.to_asn1(now)
         reqBody['rtime'] =  KerberosTime.to_asn1(now)
         reqBody['nonce'] = rand.getrandbits(31)
@@ -346,7 +353,7 @@ def getKerberosTGS(serverName, domain, kdcHost, tgt, cipher, sessionKey, options
     # Decode the TGT
     try:
         decodedTGT = decoder.decode(tgt, asn1Spec = AS_REP())[0]
-    except:
+    except Exception:
         decodedTGT = decoder.decode(tgt, asn1Spec = TGS_REP())[0]
 
     domain = domain.upper()
@@ -371,7 +378,7 @@ def getKerberosTGS(serverName, domain, kdcHost, tgt, cipher, sessionKey, options
 
     seq_set(authenticator, 'cname', clientName.components_to_asn1)
 
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc)
     authenticator['cusec'] =  now.microsecond
     authenticator['ctime'] = KerberosTime.to_asn1(now)
 
@@ -411,11 +418,11 @@ def getKerberosTGS(serverName, domain, kdcHost, tgt, cipher, sessionKey, options
     seq_set(reqBody, 'sname', serverName.components_to_asn1)
     reqBody['realm'] = domain
 
-    now = datetime.datetime.utcnow() + datetime.timedelta(days=1)
+    now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)
 
     reqBody['till'] = KerberosTime.to_asn1(now)
     reqBody['nonce'] = rand.getrandbits(31)
-    if encType != None:
+    if encType is not None:
         seq_set_iter(reqBody, 'etype', ( (int(encType),)))
     else:
         seq_set_iter(reqBody, 'etype',
@@ -449,9 +456,8 @@ def getKerberosTGS(serverName, domain, kdcHost, tgt, cipher, sessionKey, options
     cipher = _enctype_table[encTGSRepPart['key']['keytype']]
 
     # Check we've got what we asked for
-    res = decoder.decode(r, asn1Spec = TGS_REP())[0]
     spn = Principal()
-    spn.from_asn1(res['ticket'], 'realm', 'sname')
+    spn.from_asn1(tgs['ticket'], 'realm', 'sname')
 
     if spn.components[0] == serverName.components[0]:
         # Yes.. bye bye
@@ -464,54 +470,6 @@ def getKerberosTGS(serverName, domain, kdcHost, tgt, cipher, sessionKey, options
 ################################################################################
 # DCE RPC Helpers
 ################################################################################
-def getKerberosType3(cipher, sessionKey, auth_data):
-    negTokenResp = SPNEGO_NegTokenResp(auth_data)
-    # If DCE_STYLE = FALSE
-    #ap_rep = decoder.decode(negTokenResp['ResponseToken'][16:], asn1Spec=AP_REP())[0]
-    try:
-        krbError = KerberosError(packet = decoder.decode(negTokenResp['ResponseToken'][15:], asn1Spec = KRB_ERROR())[0])
-    except Exception:
-        pass
-    else:
-        raise krbError
-
-    ap_rep = decoder.decode(negTokenResp['ResponseToken'], asn1Spec=AP_REP())[0]
-
-    cipherText = ap_rep['enc-part']['cipher']
-
-    # Key Usage 12
-    # AP-REP encrypted part (includes application session
-    # subkey), encrypted with the application session key
-    # (Section 5.5.2)
-    plainText = cipher.decrypt(sessionKey, 12, cipherText)
-
-    encAPRepPart = decoder.decode(plainText, asn1Spec = EncAPRepPart())[0]
-
-    cipher = _enctype_table[int(encAPRepPart['subkey']['keytype'])]()
-    sessionKey2 = Key(cipher.enctype, encAPRepPart['subkey']['keyvalue'].asOctets())
-
-    sequenceNumber = int(encAPRepPart['seq-number'])
-
-    encAPRepPart['subkey'].clear()
-    encAPRepPart = encAPRepPart.clone()
-
-    now = datetime.datetime.utcnow()
-    encAPRepPart['cusec'] = now.microsecond
-    encAPRepPart['ctime'] = KerberosTime.to_asn1(now)
-    encAPRepPart['seq-number'] = sequenceNumber
-    encodedAuthenticator = encoder.encode(encAPRepPart)
-
-    encryptedEncodedAuthenticator = cipher.encrypt(sessionKey, 12, encodedAuthenticator, None)
-
-    ap_rep['enc-part'].clear()
-    ap_rep['enc-part']['etype'] = cipher.enctype
-    ap_rep['enc-part']['cipher'] = encryptedEncodedAuthenticator
-
-    resp = SPNEGO_NegTokenResp()
-    resp['ResponseToken'] = encoder.encode(ap_rep)
-
-    return cipher, sessionKey2, resp.getData()
-
 def getKerberosType1(username, password, domain, lmhash, nthash, aesKey='', TGT = None, TGS = None, targetName='',
                      kdcHost = None, useCache = True, dce_style = True, targetService = 'host', mutual_auth = True,
                      tgt_cache = None, channel_binding_value = None, authenticator_time = None):
@@ -520,17 +478,17 @@ def getKerberosType1(username, password, domain, lmhash, nthash, aesKey='', TGT 
     if isinstance(lmhash, str):
         try:
             lmhash = unhexlify(lmhash)
-        except TypeError:
+        except (TypeError, ValueError):
             pass
     if isinstance(nthash, str):
         try:
             nthash = unhexlify(nthash)
-        except TypeError:
+        except (TypeError, ValueError):
             pass
     if isinstance(aesKey, str):
         try:
             aesKey = unhexlify(aesKey)
-        except TypeError:
+        except (TypeError, ValueError):
             pass
 
     if TGT is None and TGS is None:

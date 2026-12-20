@@ -6,6 +6,7 @@ from hmac import compare_digest
 from Cryptodome.Cipher import ARC4
 from Cryptodome.Hash import HMAC, MD5
 from pyasn1.codec.der import decoder
+from pyasn1.error import PyAsn1Error
 from ldap3.core.exceptions import LDAPSignatureVerificationFailedError
 
 from impacket.krb5 import constants
@@ -62,11 +63,12 @@ def _unrotate(data, count):
 
 class SecurityContext:
 	overhead = 0
+	sequence_mask = (1 << 64) - 1
 
 	def __init__(self, key, send_sequence, receive_sequence, acceptor_subkey=False):
 		self._key = key
-		self._send_sequence = send_sequence
-		self._receive_sequence = receive_sequence
+		self._send_sequence = send_sequence & self.sequence_mask
+		self._receive_sequence = receive_sequence & self.sequence_mask
 
 	def get_wrap_size_limit(self, output_size, confidential=True):
 		return output_size - self.overhead
@@ -75,14 +77,14 @@ class SecurityContext:
 		if not encrypt:
 			raise GSSError('Integrity-only wrap tokens are not supported')
 		sequence = self._send_sequence
-		self._send_sequence += 1
+		self._send_sequence = (self._send_sequence + 1) & self.sequence_mask
 		return WrapResult(self._seal(message, sequence))
 
 	def unwrap(self, token):
 		message, sequence = self._unseal(token)
 		if sequence != self._receive_sequence:
 			raise GSSError(f'Out of sequence wrap token (expected {self._receive_sequence}, got {sequence})')
-		self._receive_sequence += 1
+		self._receive_sequence = (self._receive_sequence + 1) & self.sequence_mask
 		return WrapResult(message)
 
 	def _seal(self, message, sequence):
@@ -137,20 +139,26 @@ class Rc4Context(SecurityContext):
 	PADDING = b'\x01'
 	TOKEN_SIZE = len(HEADER) + 24
 	overhead = 1 + 5 + len(KRB_OID) + TOKEN_SIZE + len(PADDING)
+	sequence_mask = 0xFFFFFFFF
+
+	def __init__(self, key, send_sequence, receive_sequence, acceptor_subkey=False):
+		super().__init__(key, send_sequence, receive_sequence, acceptor_subkey)
+		self._signing_key = self._hmac(self._key.contents, b'signaturekey\x00')
+		self._kseq = self._hmac(self._key.contents, struct.pack('<I', 0))
+		local_key = bytes(byte ^ 0xf0 for byte in self._key.contents)
+		self._klocal = self._hmac(local_key, struct.pack('<I', 0))
 
 	def _hmac(self, key, data):
 		return HMAC.new(key, data, MD5).digest()
 
 	def _checksum(self, data):
-		signing_key = self._hmac(self._key.contents, b'signaturekey\x00')
-		return self._hmac(signing_key, MD5.new(struct.pack('<I', self.SEAL_SALT) + self.HEADER + data).digest())[:8]
+		return self._hmac(self._signing_key, MD5.new(struct.pack('<I', self.SEAL_SALT) + self.HEADER + data).digest())[:8]
 
 	def _sequence_cipher(self, checksum):
-		return ARC4.new(self._hmac(self._hmac(self._key.contents, struct.pack('<I', 0)), checksum))
+		return ARC4.new(self._hmac(self._kseq, checksum))
 
 	def _data_cipher(self, sequence):
-		local_key = bytes(byte ^ 0xf0 for byte in self._key.contents)
-		return ARC4.new(self._hmac(self._hmac(local_key, struct.pack('<I', 0)), sequence))
+		return ARC4.new(self._hmac(self._klocal, sequence))
 
 	def _seal(self, message, sequence):
 		sequence_bytes = struct.pack('>I', sequence)
@@ -171,7 +179,7 @@ class Rc4Context(SecurityContext):
 		if not compare_digest(self._checksum(plain), checksum):
 			raise GSSError('Integrity check failed for a Kerberos wrap token')
 		padding = plain[-1]
-		if not 1 <= padding <= 8:
+		if not 1 <= padding <= 8 or len(plain) < 8 + padding:
 			raise GSSError('Invalid padding in a Kerberos wrap token')
 		return plain[8:-padding], struct.unpack('>I', sequence_bytes[:4])[0]
 
@@ -191,18 +199,27 @@ def accept_ap_rep(token, cipher, session_key, authenticator_time, send_sequence=
 	inner = unframe_token(token)
 	token_id, payload = inner[:2], inner[2:]
 	if token_id == KRB5_ERROR:
-		error_code = int(decoder.decode(payload, asn1Spec=KRB_ERROR())[0]['error-code'])
+		try:
+			error_code = int(decoder.decode(payload, asn1Spec=KRB_ERROR())[0]['error-code'])
+		except PyAsn1Error as e:
+			raise GSSError('Malformed Kerberos KRB-ERROR token') from e
 		name, description = constants.ERROR_MESSAGES.get(error_code, (str(error_code), 'Unknown error'))
 		raise GSSError(f'Kerberos mutual authentication failed: {name} ({description})')
 	if token_id != KRB5_AP_REP:
 		raise GSSError('Expected a Kerberos AP-REP token')
 
-	ap_rep = decoder.decode(payload, asn1Spec=AP_REP())[0]
+	try:
+		ap_rep = decoder.decode(payload, asn1Spec=AP_REP())[0]
+	except PyAsn1Error as e:
+		raise GSSError('Malformed Kerberos AP-REP token') from e
 	try:
 		plain = cipher.decrypt(session_key, AP_REP_KEY_USAGE, ap_rep['enc-part']['cipher'].asOctets())
 	except InvalidChecksum as e:
 		raise GSSError('Kerberos AP-REP failed its integrity check') from e
-	enc_part = decoder.decode(plain, asn1Spec=EncAPRepPart())[0]
+	try:
+		enc_part = decoder.decode(plain, asn1Spec=EncAPRepPart())[0]
+	except PyAsn1Error as e:
+		raise GSSError('Malformed Kerberos EncAPRepPart token') from e
 	if (str(enc_part['ctime']) != KerberosTime.to_asn1(authenticator_time)
 			or int(enc_part['cusec']) != authenticator_time.microsecond):
 		raise GSSError('Kerberos AP-REP does not match the initiating authenticator')

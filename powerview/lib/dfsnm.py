@@ -1,7 +1,7 @@
 # https://github.com/Wh04m1001/DFSCoerce/blob/main/dfscoerce.py
 from impacket import system_errors
-from impacket.dcerpc.v5.ndr import NDRCALL, NDRSTRUCT
-from impacket.dcerpc.v5.dtypes import UUID, ULONG, WSTR, DWORD
+from impacket.dcerpc.v5.ndr import NDRCALL
+from impacket.dcerpc.v5.dtypes import ULONG, WSTR, DWORD
 from impacket.dcerpc.v5.rpcrt import DCERPCException
 from impacket.uuid import uuidtup_to_bin
 
@@ -34,15 +34,3 @@ class NetrDfsRemoveStdRootResponse(NDRCALL):
 	structure = (
 		('ErrorCode', ULONG),
 	)
-class NetrDfsAddRoot(NDRCALL):
-	opnum = 12
-	structure = (
-		 ('ServerName',WSTR),
-		 ('RootShare',WSTR),
-		 ('Comment',WSTR),
-		 ('ApiFlags',DWORD),
-	 )
-class NetrDfsAddRootResponse(NDRCALL):
-	 structure = (
-		 ('ErrorCode', ULONG),
-	 )

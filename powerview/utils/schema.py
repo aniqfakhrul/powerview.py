@@ -189,7 +189,10 @@ class SchemaCatalog:
         return self.available and class_name in self._object_classes
 
     def canonical_class(self, class_name: str) -> str:
-        return _names(self._object_classes[class_name].name)[0] if self.has_class(class_name) else class_name
+        if not self.has_class(class_name):
+            return class_name
+        names = _names(self._object_classes[class_name].name)
+        return names[0] if names else class_name
 
     def _class_chain(self, class_name: str) -> list:
         pending = [class_name]

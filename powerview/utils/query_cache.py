@@ -63,19 +63,23 @@ class QueryCache:
         generation = self.generation() if generation is None else generation
         key = self._generate_cache_key(search_base, search_filter, search_scope, attributes, host, raw, cache_context)
         size = self._result_size(results) + sys.getsizeof(key)
+        if self.max_entries <= 0 or size > self.max_bytes:
+            with self._lock:
+                if generation == self._generation and key in self._entries:
+                    self._remove(key)
+            return
+        copied = deepcopy(results)
         with self._lock:
             if generation != self._generation:
                 return
             if key in self._entries:
                 self._remove(key)
-            if self.max_entries <= 0 or size > self.max_bytes:
-                return
             now = self._clock()
-            for expired in [key for key, (created, _, _) in self._entries.items() if now - created >= self.cache_ttl]:
+            for expired in [k for k, (created, _, _) in self._entries.items() if now - created >= self.cache_ttl]:
                 self._remove(expired)
             while self._entries and (len(self._entries) >= self.max_entries or self._bytes + size > self.max_bytes):
                 self._remove(next(iter(self._entries)))
-            self._entries[key] = (now, deepcopy(results), size)
+            self._entries[key] = (now, copied, size)
             self._bytes += size
 
     def get(self, search_base, search_filter, search_scope, attributes, host, raw=False, cache_context=None, generation=None):
@@ -96,4 +100,4 @@ class QueryCache:
                 self._remove(key)
                 return None
             self._entries.move_to_end(key)
-            return age, deepcopy(results)
+        return age, deepcopy(results)

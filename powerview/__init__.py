@@ -36,19 +36,19 @@ except ImportError:
 sys.modules['readline'] = readline
 
 from powerview.powerview import PowerView
-from powerview.utils.helpers import *
+from powerview.utils.helpers import sanitize_component, IDict
 from powerview.utils.constants import JSON_CAPABLE_MODULES
-from powerview.utils.native import *
+from powerview.utils.native import clear_screen
 from powerview.utils.formatter import FORMATTER
 from powerview.utils.completer import Completer
-from powerview.utils.connections import CONNECTION, ConnectionSetupError
+from powerview.utils.connections import CONNECTION
 from powerview.lib.adws.error import ADWSError
 from powerview.utils.logging import LOG
 from powerview.utils.parsers import powerview_arg_parse, arg_parse
 from powerview.plugins.registry import PluginRegistry
 from powerview.plugins.loader import load_plugins
 from powerview.utils.shell import get_prompt
-from powerview.utils.colors import bcolors, Gradient
+from powerview.utils.colors import bcolors
 from powerview.utils.history import get_shell_history
 
 import ldap3
@@ -105,11 +105,17 @@ def main():
 
         # Inject plugin commands into completer
         from powerview.utils.completer import COMMANDS
+        _plugin_common_flags = [
+            '-OutFile', '-TableView', '-SortBy', '-Select', '-Where',
+            '-Count', '-NoWrap', '-Server', '-NoCache', '-NoVulnCheck', '-Raw',
+        ]
         for cmd_name, cmd_info in plugin_registry.commands.items():
-            COMMANDS[cmd_name] = [
+            declared = [
                 a["name"] if isinstance(a, dict) else a
                 for a in cmd_info["args"]
             ]
+            seen_flags = {f.casefold() for f in declared}
+            COMMANDS[cmd_name] = declared + [f for f in _plugin_common_flags if f.casefold() not in seen_flags]
 
         # Register plugin commands in argparse
         from powerview.utils.parsers import set_plugin_registry
@@ -229,7 +235,7 @@ def main():
                             elif pv_args.module.casefold() == 'get-domainobjectowner' or pv_args.module.casefold() == 'get-objectowner':
                                 entries = pv.get_domainobjectowner(args=pv_args)
                             elif pv_args.module.casefold() == 'get-domainobjectacl' or pv_args.module.casefold() == 'get-objectacl':
-                                entries = pv.get_domainobjectacl(args=pv_args)
+                                entries = pv.get_domainobjectacl(resolveguids=pv_args.resolveguids, args=pv_args)
                             elif pv_args.module.casefold() == 'find-interestingdomainacl' or pv_args.module.casefold() == 'invoke-aclscanner':
                                 entries = pv.find_interestingdomainacl(args=pv_args)
                             elif pv_args.module.casefold() == 'get-domainuser':
@@ -288,13 +294,14 @@ def main():
                                 identity = normalize_identity_value(pv_args.identity)
                                 entries = pv.get_domaincatemplate(pv_args, properties, identity)
                             elif pv_args.module.casefold() == 'remove-domaincatemplate' or pv_args.module.casefold() == 'remove-catemplate':
-                                pv.remove_domaincatemplate(identity=pv_args.identity, args=pv_args)
+                                succeed = pv.remove_domaincatemplate(identity=pv_args.identity, args=pv_args)
                             elif pv_args.module.casefold() == 'add-domaincatemplate' or pv_args.module.casefold() == 'add-catemplate':
-                                pv.add_domaincatemplate(pv_args.displayname, pv_args.name, args=pv_args)
+                                succeed = pv.add_domaincatemplate(pv_args.displayname, pv_args.name, args=pv_args)
                             elif pv_args.module.casefold() == 'add-domaincatemplateacl' or pv_args.module.casefold() == 'add-catemplateacl':
-                                pv.add_domaincatemplateacl(pv_args.template, pv_args.principalidentity, args=pv_args)
+                                succeed = pv.add_domaincatemplateacl(pv_args.template, pv_args.principalidentity, args=pv_args)
                             elif pv_args.module.casefold() == 'get-domaintrust':
-                                entries = pv.get_domaintrust(args=pv_args)
+                                properties = pv_args.properties if pv_args.properties else None
+                                entries = pv.get_domaintrust(properties=properties, args=pv_args)
                             elif pv_args.module.casefold() == 'get-domaintrustmapping':
                                 entries = pv.get_domaintrustmapping(args=pv_args)
                             elif pv_args.module.casefold() == 'get-domaintrustkey' or pv_args.module.casefold() == 'get-trustkey':
@@ -386,7 +393,8 @@ def main():
                             elif pv_args.module.casefold() == 'remove-netsession':
                                 succeed = pv.remove_netsession(computer=pv_args.computer, target_session=pv_args.target_session, args=pv_args)
                             elif pv_args.module.casefold() == 'find-localadminaccess':
-                                entries = pv.find_localadminaccess(args=pv_args)
+                                computername = pv_args.computer if pv_args.computer else pv_args.computername
+                                entries = pv.find_localadminaccess(computer=computername, args=pv_args)
                             elif pv_args.module.casefold() == 'invoke-asreproast':
                                 entries = pv.invoke_asreproast(args=pv_args)
                             elif pv_args.module.casefold() == 'invoke-kerberoast':
@@ -429,7 +437,7 @@ def main():
                             elif pv_args.module.casefold() == 'add-domaingpo' or pv_args.module.casefold() == 'add-gpo':
                                 succeed = pv.add_domaingpo(identity=pv_args.identity, description=pv_args.description, basedn=pv_args.basedn, args=pv_args)
                             elif pv_args.module.casefold() == 'add-domainou' or pv_args.module.casefold() == 'add-ou':
-                                pv.add_domainou(identity=pv_args.identity, basedn=pv_args.basedn, args=pv_args)
+                                succeed = pv.add_domainou(identity=pv_args.identity, basedn=pv_args.basedn, args=pv_args)
                             elif pv_args.module.casefold() == 'add-netservice':
                                 succeed = pv.add_netservice(
                                     computer_name=pv_args.computer,
@@ -444,14 +452,14 @@ def main():
                                     password=pv_args.password
                                 )
                             elif pv_args.module.casefold() == 'remove-domainou' or pv_args.module.casefold() == 'remove-ou':
-                                pv.remove_domainou(identity=pv_args.identity, args=pv_args)
+                                succeed = pv.remove_domainou(identity=pv_args.identity, args=pv_args)
                             elif pv_args.module.casefold() == 'remove-netservice':
                                 succeed = pv.remove_netservice(
                                     computer_name=pv_args.computer,
                                     service_name=pv_args.service_name
                                 )
                             elif pv_args.module.casefold() == 'add-domainobjectacl' or pv_args.module.casefold() == 'add-objectacl':
-                                pv.add_domainobjectacl(
+                                succeed = pv.add_domainobjectacl(
                                     targetidentity=pv_args.targetidentity,
                                     principalidentity=pv_args.principalidentity,
                                     rights=pv_args.rights,
@@ -470,7 +478,7 @@ def main():
                                 if succeed:
                                     logging.info('Access entry updated')
                             elif pv_args.module.casefold() == 'remove-domainobjectacl' or pv_args.module.casefold() == 'remove-objectacl':
-                                pv.remove_domainobjectacl(
+                                succeed = pv.remove_domainobjectacl(
                                     targetidentity=pv_args.targetidentity,
                                     principalidentity=pv_args.principalidentity,
                                     rights=pv_args.rights,
@@ -491,18 +499,19 @@ def main():
                             elif pv_args.module.casefold() == 'set-domainobjectdn' or pv_args.module.casefold() == 'set-adobjectdn':
                                 succeed = pv.set_domainobjectdn(pv_args.identity, destination_dn=pv_args.destination_dn, args=pv_args)
                             elif pv_args.module.casefold() == 'set-domaindnsrecord':
-                                pv.set_domaindnsrecord(recordname=pv_args.recordname, recordaddress=pv_args.recordaddress, zonename=pv_args.zonename, oldaddress=pv_args.oldaddress)
+                                succeed = pv.set_domaindnsrecord(recordname=pv_args.recordname, recordaddress=pv_args.recordaddress, zonename=pv_args.zonename, oldaddress=pv_args.oldaddress)
                             elif pv_args.module.casefold() == 'set-domaincatemplate' or pv_args.module.casefold() == 'set-catemplate':
-                                pv.set_domaincatemplate(pv_args.identity, pv_args)
+                                succeed = pv.set_domaincatemplate(pv_args.identity, pv_args)
                             elif pv_args.module.casefold() == 'set-domainuserpassword':
                                 succeed = pv.set_domainuserpassword(pv_args.identity, pv_args.accountpassword, oldpassword=pv_args.oldpassword, args=pv_args)
                             elif pv_args.module.casefold() == 'set-domaincomputerpassword':
                                 succeed = pv.set_domaincomputerpassword(pv_args.identity, pv_args.accountpassword, oldpassword=pv_args.oldpassword, args=pv_args)
                             elif pv_args.module.casefold() == 'set-domainrbcd' or pv_args.module.casefold() == 'set-rbcd':
-                                pv.set_domainrbcd(pv_args.identity, pv_args.delegatefrom, args=pv_args)
+                                succeed = pv.set_domainrbcd(pv_args.identity, pv_args.delegatefrom, args=pv_args)
                             elif pv_args.module.casefold() == 'set-shadowcredential' or pv_args.module.casefold() == 'set-shadowcred':
                                 if pv_args.remove and not pv_args.deviceid:
                                     logging.error('-DeviceId flag is required when using -Remove')
+                                    succeed = False
                                 else:
                                     entries = pv.set_shadowcredential(args=pv_args)
                             elif pv_args.module.casefold() == 'get-shadowcredential' or pv_args.module.casefold() == 'get-shadowcred':
@@ -510,47 +519,47 @@ def main():
                             elif pv_args.module.casefold() == 'remove-shadowcredential' or pv_args.module.casefold() == 'remove-shadowcred':
                                 entries = pv.remove_shadowcredential(args=pv_args)
                             elif pv_args.module.casefold() == 'set-domainobjectowner' or pv_args.module.casefold() == 'set-objectowner':
-                                pv.set_domainobjectowner(pv_args.targetidentity, pv_args.principalidentity, args=pv_args)
+                                succeed = pv.set_domainobjectowner(pv_args.targetidentity, pv_args.principalidentity, args=pv_args)
                             elif pv_args.module.casefold() == 'add-domaincomputer' or pv_args.module.casefold() == 'add-adcomputer':
-                                pv.add_domaincomputer(args=pv_args)
+                                succeed = pv.add_domaincomputer(args=pv_args)
                             elif pv_args.module.casefold() == 'add-domaingmsa' or pv_args.module.casefold() == 'add-gmsa':
-                                pv.add_domaingmsa(args=pv_args)
+                                succeed = pv.add_domaingmsa(args=pv_args)
                             elif pv_args.module.casefold() == 'add-domaindmsa' or pv_args.module.casefold() == 'add-dmsa':
-                                pv.add_domaindmsa(args=pv_args)
+                                succeed = pv.add_domaindmsa(args=pv_args)
                             elif pv_args.module.casefold() == 'add-domaindnsrecord':
-                                pv.add_domaindnsrecord(args=pv_args)
+                                succeed = pv.add_domaindnsrecord(args=pv_args)
                             elif pv_args.module.casefold() == 'add-domainuser' or pv_args.module.casefold() == 'add-aduser':
-                                pv.add_domainuser(pv_args.username, pv_args.password, args=pv_args)
+                                succeed = pv.add_domainuser(pv_args.username, pv_args.password, args=pv_args)
                             elif pv_args.module.casefold() == 'add-domaingroup' or pv_args.module.casefold() == 'add-adgroup':
-                                pv.add_domaingroup(pv_args.identity, basedn=pv_args.basedn, args=pv_args)
+                                succeed = pv.add_domaingroup(pv_args.identity, basedn=pv_args.basedn, args=pv_args)
                             elif pv_args.module.casefold() == 'remove-domainobject' or pv_args.module.casefold() == 'remove-adobject':
                                 identity = normalize_identity_value(pv_args.identity)
-                                pv.remove_domainobject(identity, args=pv_args)
+                                succeed = pv.remove_domainobject(identity, args=pv_args)
                             elif pv_args.module.casefold() == 'remove-domaindmsa' or pv_args.module.casefold() == 'remove-dmsa':
-                                pv.remove_domaindmsa(args=pv_args)
+                                succeed = pv.remove_domaindmsa(args=pv_args)
                             elif pv_args.module.casefold() == 'remove-domaingmsa' or pv_args.module.casefold() == 'remove-gmsa':
-                                pv.remove_domaingmsa(args=pv_args)
+                                succeed = pv.remove_domaingmsa(args=pv_args)
                             elif pv_args.module.casefold() == 'remove-domainuser' or pv_args.module.casefold() == 'remove-aduser':
-                                pv.remove_domainuser(pv_args.identity)
+                                succeed = pv.remove_domainuser(pv_args.identity)
                             elif pv_args.module.casefold() == 'remove-domaindnsrecord':
-                                pv.remove_domaindnsrecord(args=pv_args)
+                                succeed = pv.remove_domaindnsrecord(args=pv_args)
                             elif pv_args.module.casefold() == 'disable-domaindnsrecord':
-                                pv.disable_domaindnsrecord(recordname=pv_args.recordname, zonename=pv_args.zonename)
+                                succeed = pv.disable_domaindnsrecord(recordname=pv_args.recordname, zonename=pv_args.zonename)
                             elif pv_args.module.casefold() == 'restore-domainobject' or pv_args.module.casefold() == 'restore-adobject':
-                                pv.restore_domainobject(args=pv_args)
+                                succeed = pv.restore_domainobject(args=pv_args)
                             elif pv_args.module.casefold() == 'remove-domaincomputer' or pv_args.module.casefold() == 'remove-adcomputer':
-                                pv.remove_domaincomputer(pv_args.computername, args=pv_args)
+                                succeed = pv.remove_domaincomputer(pv_args.computername, args=pv_args)
                             elif pv_args.module.casefold() == 'add-gplink':
-                                pv.add_gplink(guid=pv_args.guid, targetidentity=pv_args.targetidentity, link_enabled=pv_args.link_enabled, enforced=pv_args.enforced, args=pv_args)
+                                succeed = pv.add_gplink(guid=pv_args.guid, targetidentity=pv_args.targetidentity, link_enabled=pv_args.link_enabled, enforced=pv_args.enforced, args=pv_args)
                             elif pv_args.module.casefold() == 'remove-gplink':
-                                pv.remove_gplink(guid=pv_args.guid, targetidentity=pv_args.targetidentity, args=pv_args)
+                                succeed = pv.remove_gplink(guid=pv_args.guid, targetidentity=pv_args.targetidentity, args=pv_args)
                             elif pv_args.module.casefold() == 'dump-schema':
                                 schema = pv.conn.get_schema_info(raw=True)
                                 if pv_args.text:
                                     print(schema)
                                 else:
                                     if not pv_args.outfile:
-                                        pv_args.outfile = f"{powerview.conn.get_domain().lower()}-schema.json"
+                                        pv_args.outfile = f"{pv.conn.get_domain().lower()}-schema.json"
                                     schema.to_file(os.path.expanduser(pv_args.outfile))
                                     logging.info(f"Schema dumped to {pv_args.outfile}")
                             elif pv_args.module.casefold() == 'dump-serverinfo':
@@ -559,7 +568,7 @@ def main():
                                     print(server_info)
                                 else:
                                     if not pv_args.outfile:
-                                        pv_args.outfile = f"{powerview.conn.get_domain().lower()}-server_info.json"
+                                        pv_args.outfile = f"{pv.conn.get_domain().lower()}-server_info.json"
                                     server_info.to_file(os.path.expanduser(pv_args.outfile))
                                     logging.info(f"Server info dumped to {pv_args.outfile}")
                             elif pv_args.module.casefold() == 'get_pool_stats':
@@ -599,19 +608,24 @@ def main():
                                 name = getattr(pv_args, 'name', None)
                                 if not name:
                                     logging.error("Usage: Enable-Plugin -Name <plugin_name>")
+                                    succeed = False
                                 elif not pv.plugin_registry.enable_plugin(name):
                                     logging.error(f"Plugin '{name}' not found")
+                                    succeed = False
                             elif pv_args.module.casefold() == 'disable-plugin' and pv.plugin_registry:
                                 name = getattr(pv_args, 'name', None)
                                 if not name:
                                     logging.error("Usage: Disable-Plugin -Name <plugin_name>")
+                                    succeed = False
                                 elif not pv.plugin_registry.disable_plugin(name):
                                     logging.error(f"Plugin '{name}' not found")
+                                    succeed = False
                             elif pv.plugin_registry and pv.plugin_registry.find_command(pv_args.module)[1]:
                                 try:
                                     entries = pv.execute(pv_args)
                                 except Exception as e:
                                     logging.error(f"Plugin command '{pv_args.module}' failed: {e}")
+                                    succeed = False
                                     if args.stack_trace:
                                         import traceback
                                         logging.debug(traceback.format_exc())
@@ -651,17 +665,20 @@ def main():
 
                             if entries or _header_rows_mode or _json_mode:
                                 if pv_args.outfile:
-                                    if os.path.exists(pv_args.outfile):
+                                    if os.path.exists(os.path.expanduser(pv_args.outfile)):
                                         logging.error("%s exists "%(pv_args.outfile))
                                         exit_one_shot_on_error()
                                         continue
 
                                 formatter = FORMATTER(pv_args)
+                                _entries_transformed = False
                                 if hasattr(pv_args, 'where') and pv_args.where is not None:
                                     entries = formatter.alter_entries(entries,pv_args.where)
+                                    _entries_transformed = True
 
                                 if hasattr(pv_args, 'sort_by') and pv_args.sort_by is not None:
                                     entries = formatter.sort_entries(entries,pv_args.sort_by)
+                                    _entries_transformed = True
 
                                 entries, _modifier_failed = FORMATTER.normalize_json_result(
                                     entries, _json_mode
@@ -670,6 +687,7 @@ def main():
 
                                 if entries is None:
                                     logging.error(f'Key not available')
+                                    exit_one_shot_on_error()
                                 else:
                                     if hasattr(pv_args, "count") and pv_args.count:
                                         formatter.count(entries)
@@ -684,7 +702,7 @@ def main():
                                             formatter.print_select(entries)
                                     else:
                                         if _header_rows_mode:
-                                            if len(entries) == len(_orig_rows):
+                                            if not _entries_transformed:
                                                 # Untouched by -Where/-SortBy: reuse the
                                                 # original rows so duplicate headers and
                                                 # ragged rows render exactly as before.
@@ -704,11 +722,6 @@ def main():
                                 using_cache = isinstance(first_entry, dict) and first_entry.get('from_cache', False)
                             else:
                                 using_cache = False
-
-                            temp_powerview = None
-                            current_target_domain = None
-                            conn.set_ldap_address(init_ldap_address)
-                            conn.set_targetDomain(None)
                         except ldap3.core.exceptions.LDAPInvalidFilterError as e:
                             logging.error(str(e))
                             exit_one_shot_on_error()
@@ -720,19 +733,22 @@ def main():
                             exit_one_shot_on_error()
                         except ldap3.core.exceptions.LDAPSocketSendError as e:
                             logging.error(str(e))
-                            conn.reset_connection()
+                            pv.conn.reset_connection()
                             exit_one_shot_on_error()
                         except ldap3.core.exceptions.LDAPSocketReceiveError as e:
                             logging.error(str(e))
-                            conn.reset_connection()
+                            pv.conn.reset_connection()
                             exit_one_shot_on_error()
+                        finally:
+                            temp_powerview = None
+                            current_target_domain = None
+                            conn.set_ldap_address(init_ldap_address)
+                            conn.set_targetDomain(None)
             except KeyboardInterrupt as error:
                 print(file=sys.stderr)
                 recover_interrupted_session(error)
                 exit_one_shot_on_error()
             except EOFError:
-                if args.mcp and hasattr(powerview, 'mcp_server') and powerview.mcp_server.get_status():
-                    powerview.mcp_server.stop()
                 log_handler.save_history()
                 print("Exiting...", file=sys.stderr)
                 sys.exit(0)

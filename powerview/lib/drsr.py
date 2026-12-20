@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 import struct
-import logging
 
 from impacket.dcerpc.v5 import drsuapi, transport, epm
-from impacket.dcerpc.v5.rpcrt import RPC_C_AUTHN_LEVEL_PKT_PRIVACY, DCERPCException
+from impacket.dcerpc.v5.rpcrt import (
+	RPC_C_AUTHN_GSS_NEGOTIATE,
+	RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+	DCERPCException,
+)
 
 
 class DRSHandler:
@@ -33,28 +36,50 @@ class DRSHandler:
 			raise ConnectionError(f"Failed to map DRSUAPI endpoint on {target}: {e}")
 
 		rpctransport = transport.DCERPCTransportFactory(string_binding)
+		auth_domain = (
+			self.connection._bind_domain()
+			if hasattr(self.connection, '_bind_domain')
+			else self.connection.domain
+		)
 		rpctransport.set_credentials(
 			self.connection.username,
 			self.connection.password,
-			self.connection.domain,
+			auth_domain,
 			self.connection.lmhash,
 			self.connection.nthash,
+			aesKey=getattr(self.connection, 'auth_aes_key', None),
 			TGT=self.connection.TGT,
 		)
 
 		if hasattr(rpctransport, 'set_kerberos') and self.connection.use_kerberos:
 			rpctransport.set_kerberos(True, kdcHost=self.connection.kdcHost)
+			remote_name = getattr(self.connection, 'ldap_address', None)
+			if remote_name and hasattr(rpctransport, 'setRemoteName'):
+				rpctransport.setRemoteName(remote_name)
 
 		rpctransport.setRemoteHost(target)
 
+		dce = None
 		try:
 			dce = rpctransport.get_dce_rpc()
+			if self.connection.use_kerberos:
+				dce.set_auth_type(RPC_C_AUTHN_GSS_NEGOTIATE)
 			dce.set_auth_level(RPC_C_AUTHN_LEVEL_PKT_PRIVACY)
 			dce.connect()
 			dce.bind(drsuapi.MSRPC_UUID_DRSUAPI)
 		except DCERPCException as e:
+			if dce is not None:
+				try:
+					dce.disconnect()
+				except Exception:
+					pass
 			raise ConnectionError(f"DRSUAPI RPC connection failed: {e}")
 		except Exception as e:
+			if dce is not None:
+				try:
+					dce.disconnect()
+				except Exception:
+					pass
 			raise ConnectionError(f"Failed to connect to DRSUAPI on {target}: {e}")
 
 		# DRSBind
@@ -177,7 +202,7 @@ class DRSHandler:
 		key_data = None
 		if ret == 0 and len(resp) > 24:
 			c_ngc = struct.unpack('<I', resp[12:16])[0]
-			if c_ngc > 0 and len(resp) >= 24 + c_ngc:
+			if c_ngc > 0 and len(resp) >= 24 + c_ngc + 4:
 				key_data = resp[24:24 + c_ngc]
 		return ret, key_data
 

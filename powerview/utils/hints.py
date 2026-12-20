@@ -98,6 +98,9 @@ def patch_ldap3_exceptions():
     """
     from ldap3.core.exceptions import LDAPOperationResult
 
+    if getattr(LDAPOperationResult, '_powerview_hints_patched', False):
+        return
+
     _original_init = LDAPOperationResult.__init__
 
     def _init_with_hint(self, result=None, description=None, dn=None,
@@ -122,3 +125,4 @@ def patch_ldap3_exceptions():
 
     LDAPOperationResult.__init__ = _init_with_hint
     LDAPOperationResult.__str__ = _str_with_hint
+    LDAPOperationResult._powerview_hints_patched = True

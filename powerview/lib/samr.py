@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import logging
 
-from impacket.dcerpc.v5 import transport, samr
+from impacket.dcerpc.v5 import samr
 from powerview.utils.query_cache import QueryCache
 
 class SamrObject:
@@ -13,7 +13,6 @@ class SamrObject:
 	def __init__(self, connection, port=445):
 		self.connection = connection
 		self.port = port
-		self.pipetriggered = False
 
 	def connect(self, target):
 		stringBinding = self.KNOWN_PROTOCOLS[self.port]['bindstr'] % target
@@ -26,12 +25,27 @@ class SamrObject:
 		return dce
 
 	def open_handle(self, dce, builtin=False):
-		index = 1 if builtin else 0
 		server_handle = samr.hSamrConnect(dce)['ServerHandle']
-		domain_name = samr.hSamrEnumerateDomainsInSamServer(dce, server_handle)['Buffer']['Buffer'][index]['Name']
-		domain_id = samr.hSamrLookupDomainInSamServer(dce, server_handle, domain_name)['DomainId']
-		domain_handle = samr.hSamrOpenDomain(dce, server_handle, domainId=domain_id)['DomainHandle']
-		return domain_handle
+		try:
+			domains = samr.hSamrEnumerateDomainsInSamServer(dce, server_handle)['Buffer']['Buffer']
+			domain_name = None
+			for entry in domains:
+				name = entry['Name']
+				is_builtin = str(name).lower() == 'builtin'
+				if builtin and is_builtin:
+					domain_name = name
+					break
+				if not builtin and not is_builtin:
+					domain_name = name
+					break
+			if domain_name is None:
+				index = 1 if builtin and len(domains) > 1 else 0
+				domain_name = domains[index]['Name']
+			domain_id = samr.hSamrLookupDomainInSamServer(dce, server_handle, domain_name)['DomainId']
+			domain_handle = samr.hSamrOpenDomain(dce, server_handle, domainId=domain_id)['DomainHandle']
+			return domain_handle
+		finally:
+			self.close_handle(dce, server_handle)
 
 	def get_object_rid(self, dce, domain_handle, object_name):
 		object_id = None
@@ -51,25 +65,40 @@ class SamrObject:
 		samr.hSamrCloseHandle(dce, handle)
 
 	def get_all_local_users(self, dce, domain_handle):
+		enumeration_context = 0
 		try:
-			response = samr.hSamrEnumerateUsersInDomain(dce, domain_handle, samr.USER_NORMAL_ACCOUNT)
-			for item in response['Buffer']['Buffer']:
-				yield item
-		except samr.DCERPCSessionError as e:
-			if str(e).find('STATUS_MORE_ENTRIES') < 0:
-				raise
+			while True:
+				more = False
+				try:
+					response = samr.hSamrEnumerateUsersInDomain(
+						dce,
+						domain_handle,
+						samr.USER_NORMAL_ACCOUNT,
+						enumerationContext=enumeration_context,
+					)
+				except samr.DCERPCSessionError as e:
+					if str(e).find('STATUS_MORE_ENTRIES') >= 0:
+						response = e.get_packet()
+						more = True
+					else:
+						raise
+				for item in response['Buffer']['Buffer']:
+					yield item
+				enumeration_context = response['EnumerationContext']
+				if not more:
+					break
 		finally:
 			self.close_handle(dce, domain_handle)
 
 	def get_local_group(self, dce, domain_handle, gid):
-		group_handle = samr.hSamrOpenGroup(dce, domain_handle, groupId=gid)['GroupHandle']
-		group_sid = samr.hSamrRidToSid(dce, group_handle, gid)['Sid']
+		group_sid = samr.hSamrRidToSid(dce, domain_handle, gid)['Sid']
 		si = samr.PSAMPR_SID_INFORMATION()
 		si['SidPointer'] = group_sid
-		self.close_handle(dce, group_handle)
 		return si
 
 	def get_local_user(self, dce, domain_handle, user_rid):
+		user_handle = None
+		builtin_handle = None
 		try:
 			user_handle = self.get_user_handle(dce, domain_handle, user_rid)
 			response = samr.hSamrQueryInformationUser2(dce, user_handle, samr.USER_INFORMATION_CLASS.UserAllInformation)
@@ -77,70 +106,52 @@ class SamrObject:
 
 			# Get groups that user is member of
 			groups = samr.hSamrGetGroupsForUser(dce, user_handle)['Groups']['Groups']
-			group_id_list = list(map(lambda g: g['RelativeId'], groups))
-			
+			group_id_list = [g['RelativeId'] for g in groups]
+
 			sidArray = samr.SAMPR_PSID_ARRAY()
+			# Include the user's own SID so direct local alias memberships (e.g. Administrators) are resolved
+			user_si = samr.PSAMPR_SID_INFORMATION()
+			user_si['SidPointer'] = samr.hSamrRidToSid(dce, domain_handle, user_rid)['Sid']
+			sidArray['Sids'].append(user_si)
 			for gid in group_id_list:
 				si = self.get_local_group(dce, domain_handle, gid)
 				sidArray['Sids'].append(si)
 
-			global_lookup_ids = samr.hSamrLookupIdsInDomain(dce, domain_handle, group_id_list)
-			response.fields['GlobalGroups'] = list(map(lambda a: a['Data'], global_lookup_ids['Names']['Element']))
-			self.close_handle(dce, domain_handle)
+			if group_id_list:
+				global_lookup_ids = samr.hSamrLookupIdsInDomain(dce, domain_handle, group_id_list)
+				response.fields['GlobalGroups'] = [a['Data'] for a in global_lookup_ids['Names']['Element']]
+			else:
+				response.fields['GlobalGroups'] = []
 
-			domain_handle = self.open_handle(dce, builtin=True)
-			alias_membership = samr.hSamrGetAliasMembership(dce, domain_handle, sidArray)
-			alias_id_list = list(map(lambda a: a['Data'], alias_membership['Membership']['Element']))
+			builtin_handle = self.open_handle(dce, builtin=True)
+			alias_membership = samr.hSamrGetAliasMembership(dce, builtin_handle, sidArray)
+			alias_id_list = [a['Data'] for a in alias_membership['Membership']['Element']]
 
-			local_lookup_ids = samr.hSamrLookupIdsInDomain(dce, domain_handle, alias_id_list)
-			response.fields['LocalGroups'] = list(map(lambda a: a['Data'], local_lookup_ids['Names']['Element']))
+			if alias_id_list:
+				local_lookup_ids = samr.hSamrLookupIdsInDomain(dce, builtin_handle, alias_id_list)
+				response.fields['LocalGroups'] = [a['Data'] for a in local_lookup_ids['Names']['Element']]
+			else:
+				response.fields['LocalGroups'] = []
 			return response
 		except samr.DCERPCSessionError as e:
 			if str(e).find('STATUS_MORE_ENTRIES') < 0:
 				raise
 		finally:
-			self.close_handle(dce, domain_handle)
-
-	def add_computer_opnum12(self, dce, domain_handle, computer_name, computer_password, no_password=False):
-		user_handle = None
-		try:
-			# Step 1: Create normal user via Opnum 12 (SamrCreateUserInDomain)
-			# Server hardcodes AccountType=USER_NORMAL_ACCOUNT (0x10)
-			try:
-				create_user = samr.hSamrCreateUserInDomain(
-					dce, domain_handle, computer_name,
-					samr.USER_FORCE_PASSWORD_CHANGE
-				)
-				QueryCache.invalidate_all()
-			except samr.DCERPCSessionError as e:
-				if e.error_code == 0xc0000022:
-					raise Exception("Insufficient rights to create a machine account!")
-				elif e.error_code == 0xc00002e7:
-					raise Exception("Machine account quota exceeded!")
-				raise
-
-			user_handle = create_user['UserHandle']
-
-			# Step 2: Set password before UAC change
-			if not no_password:
-				samr.hSamrSetPasswordInternal4New(dce, user_handle, computer_password)
-				QueryCache.invalidate_all()
-
-			# Step 3: Re-open with MAXIMUM_ALLOWED for UAC change
-			user_rid = samr.hSamrLookupNamesInDomain(dce, domain_handle, [computer_name])['RelativeIds']['Element'][0]
-			self.close_handle(dce, user_handle)
-			user_handle = samr.hSamrOpenUser(dce, domain_handle, samr.MAXIMUM_ALLOWED, user_rid)['UserHandle']
-
-			# Step 4: Morph normal user -> workstation trust account via UserControlInformation (Opnum 37)
-			req = samr.SAMPR_USER_INFO_BUFFER()
-			req['tag'] = samr.USER_INFORMATION_CLASS.UserControlInformation
-			req['Control']['UserAccountControl'] = samr.USER_WORKSTATION_TRUST_ACCOUNT | (0x20 if no_password else 0)
-			samr.hSamrSetInformationUser2(dce, user_handle, req)
-			QueryCache.invalidate_all()
-			return True
-		finally:
 			if user_handle is not None:
-				self.close_handle(dce, user_handle)
+				try:
+					self.close_handle(dce, user_handle)
+				except Exception:
+					pass
+			if builtin_handle is not None:
+				try:
+					self.close_handle(dce, builtin_handle)
+				except Exception:
+					pass
+			if domain_handle is not None:
+				try:
+					self.close_handle(dce, domain_handle)
+				except Exception:
+					pass
 
 	def add_computer(self, dce, domain_handle, computer_name, computer_password, no_password=False):
 		"""Create computer via Opnum 50 (SamrCreateUser2InDomain) with explicit workstation trust type."""
@@ -171,6 +182,7 @@ class SamrObject:
 			# Set UAC flags
 			user_rid = samr.hSamrLookupNamesInDomain(dce, domain_handle, [computer_name])['RelativeIds']['Element'][0]
 			self.close_handle(dce, user_handle)
+			user_handle = None
 			user_handle = samr.hSamrOpenUser(dce, domain_handle, samr.MAXIMUM_ALLOWED, user_rid)['UserHandle']
 
 			req = samr.SAMPR_USER_INFO_BUFFER()

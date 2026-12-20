@@ -3,10 +3,9 @@ import os
 import logging
 import sys
 from datetime import date, datetime, timedelta
-from sys import platform
-if platform == "linux" or platform == "linux2":
+try:
     import gnureadline as readline
-else:
+except ImportError:
     import readline
 
 DEBUG = 'DEBUG'
@@ -22,17 +21,17 @@ class CustomFormatter(logging.Formatter):
     def __init__(self, fmt):
         super().__init__()
         self.fmt = fmt
-        self.FORMATS = {
-            logging.DEBUG: self.grey + self.fmt + self.reset,
-            logging.INFO: self.green + self.fmt + self.reset,
-            logging.WARNING: self.yellow + self.fmt + self.reset,
-            logging.ERROR: self.red + self.fmt + self.reset,
-            logging.CRITICAL: self.bold_red + self.fmt + self.reset
+        self._formatters = {
+            logging.DEBUG: logging.Formatter(self.grey + self.fmt + self.reset, "%Y-%m-%d %H:%M:%S"),
+            logging.INFO: logging.Formatter(self.green + self.fmt + self.reset, "%Y-%m-%d %H:%M:%S"),
+            logging.WARNING: logging.Formatter(self.yellow + self.fmt + self.reset, "%Y-%m-%d %H:%M:%S"),
+            logging.ERROR: logging.Formatter(self.red + self.fmt + self.reset, "%Y-%m-%d %H:%M:%S"),
+            logging.CRITICAL: logging.Formatter(self.bold_red + self.fmt + self.reset, "%Y-%m-%d %H:%M:%S"),
         }
+        self._default_formatter = logging.Formatter(self.fmt, "%Y-%m-%d %H:%M:%S")
 
     def format(self, record):
-        log_fmt = self.FORMATS.get(record.levelno)
-        formatter = logging.Formatter(log_fmt, "%Y-%m-%d %H:%M:%S")
+        formatter = self._formatters.get(record.levelno, self._default_formatter)
         return formatter.format(record)
 
 class HistoryConsole:
@@ -107,11 +106,10 @@ class LOG:
                 try:
                     if datetime.fromtimestamp(entry.stat().st_mtime) < cutoff:
                         os.remove(entry.path)
-                        logging.debug(f"[LOG] Deleted old log file: {entry.name}")
-                except Exception as e:
-                    logging.debug(f"[LOG] Could not remove old log {entry.name}: {e}")
-        except Exception as e:
-            logging.debug(f"[LOG] Log cleanup failed: {e}")
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     def create_folder(self, folder=None):
         folder = folder if folder else self.logs_folder
@@ -120,40 +118,30 @@ class LOG:
     def setup_logger(self, level=logging.INFO):
         if level == DEBUG:
             level = logging.DEBUG
-       
+
         logger = logging.getLogger()
         logger.setLevel(logging.DEBUG)
 
+        for handler in list(logger.handlers):
+            if getattr(handler, '_powerview_handler', False):
+                logger.removeHandler(handler)
+                handler.close()
+
         file_path = os.path.join(self.logs_folder, self.file_name)
-        fileh = logging.FileHandler(file_path, 'a')
+        fileh = logging.FileHandler(file_path, 'a', encoding='utf-8')
         formatter = logging.Formatter('[%(asctime)s] %(name)s %(levelname)s %(message)s')
         fileh.setFormatter(formatter)
+        fileh._powerview_handler = True
         logger.addHandler(fileh)
 
         fmt = '[%(asctime)s] %(message)s'
         stdout_handler = logging.StreamHandler()
         stdout_handler.setLevel(level)
         stdout_handler.setFormatter(CustomFormatter(fmt))
+        stdout_handler._powerview_handler = True
 
         logger.addHandler(stdout_handler)
         return logger
-
-    def write(self, file_name, text):
-        success = False
-
-        if not os.path.exists(self.root_folder):
-            os.makedirs(self.root_folder)
-
-        abspath = os.path.join(self.root_folder, file_name)
-
-        try:
-            with open(abspath, "a") as f:
-                f.write(text + "\n")
-            success = True
-        except (IOError, FileNotFoundError, PermissionError) as e:
-            logging.error("Error writing to %s (%s)" % (abspath, str(e)))
-
-        return success
 
     @staticmethod
     def write_to_file(file_name, text):
@@ -162,7 +150,7 @@ class LOG:
         abspath = os.path.expanduser(file_name)
 
         try:
-            with open(abspath, "a") as f:
+            with open(abspath, "a", encoding="utf-8") as f:
                 f.write(text + "\n")
                 success = True
         except (IOError, FileNotFoundError, PermissionError) as e:

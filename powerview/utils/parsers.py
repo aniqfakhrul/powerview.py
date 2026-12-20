@@ -1,9 +1,7 @@
 import argparse
 import sys
-import logging
 
-from impacket import version
-from powerview.utils.colors import bcolors, Gradient
+from powerview.utils.colors import bcolors
 from powerview.utils.helpers import escape_filter_chars_except_asterisk, parse_hashes, parse_username, parse_identity, parse_identity_list
 from powerview.utils.obfuscation import ObfuscationError, ObfuscationSettings, operations_argument, option_argument
 from powerview._version import BANNER,__version__
@@ -94,7 +92,7 @@ def arg_parse():
 	mcp.add_argument('--mcp', dest='mcp', action='store_true', help='Enable Model Context Protocol mode for AI assistants')
 	mcp.add_argument('--mcp-host', dest='mcp_host', action='store', default='127.0.0.1', help='Specify custom bind interface for MCP (Default: 127.0.0.1)')
 	mcp.add_argument('--mcp-port', dest='mcp_port', action='store', type=int, default=8080, help='Specify custom port for MCP server (Default: 8080)')
-	mcp.add_argument('--mcp-name', dest='mcp_name', action='store', default='PowerView', help='Specify MCP server name (Default: PowerView MCP)')
+	mcp.add_argument('--mcp-name', dest='mcp_name', action='store', default='PowerView', help='Specify MCP server name (Default: PowerView)')
 	mcp.add_argument('--mcp-path', dest='mcp_path', action='store', default='/mcp', help='Specify MCP server path (Default: /mcp)')
 	
 	obfuscation = parser.add_argument_group('obfuscation')
@@ -143,13 +141,13 @@ class Helper:
 		"""Parse the properties argument into a list."""
 		if not value:
 			return []
-		return [prop for prop in value.strip().split(',') if prop]
+		return [prop.strip() for prop in value.strip().split(',') if prop.strip()]
 
 	def parse_select(value):
 		"""Parse the select argument into a list or return the digit if value is a digit."""
 		if value and value.isdigit():
 			return int(value)
-		return value.strip().split(',') if value else []
+		return [item.strip() for item in value.strip().split(',') if item.strip()] if value else []
 
 	def parse_tableview(value):
 		"""Validate the tableview argument and canonicalise it to lower case."""
@@ -176,7 +174,7 @@ def powerview_arg_parse(cmd):
 	parser.add_argument('-NoWrap', action='store_true', dest='nowrap')
 
 	#clear cache
-	clear_cache_parser = subparsers.add_parser('Clear-Cache', exit_on_error=False)
+	subparsers.add_parser('Clear-Cache', exit_on_error=False)
 
 	#login-as
 	login_as_parser = subparsers.add_parser('Login-As', exit_on_error=False)
@@ -775,7 +773,7 @@ def powerview_arg_parse(cmd):
 	get_netcomputerinfo_group = get_netcomputerinfo_parser.add_mutually_exclusive_group(required=True)
 	get_netcomputerinfo_group.add_argument('-Computer', action='store', default=None, dest='computer', type=lambda value: escape_filter_chars_except_asterisk(value))
 	get_netcomputerinfo_group.add_argument('-ComputerName', action='store', default=None, dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
-	get_netcomputerinfo_parser.add_argument('-Username', action='store', default=None, dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	get_netcomputerinfo_parser.add_argument('-Username', action='store', default=None, dest='username')
 	get_netcomputerinfo_cred_group = get_netcomputerinfo_parser.add_mutually_exclusive_group()
 	get_netcomputerinfo_cred_group.add_argument('-Password', action='store', default=None, dest='password')
 	get_netcomputerinfo_cred_group.add_argument('-Hash', action='store', default=None, dest='hash')
@@ -791,7 +789,7 @@ def powerview_arg_parse(cmd):
 	get_netloggedon_group = get_netloggedon_parser.add_mutually_exclusive_group(required=True)
 	get_netloggedon_group.add_argument('-Computer', action='store', default=None, dest='computer', type=lambda value: escape_filter_chars_except_asterisk(value))
 	get_netloggedon_group.add_argument('-ComputerName', action='store', default=None, dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
-	get_netloggedon_parser.add_argument('-Username', action='store', default=None, dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	get_netloggedon_parser.add_argument('-Username', action='store', default=None, dest='username')
 	get_netloggedon_cred_group = get_netloggedon_parser.add_mutually_exclusive_group()
 	get_netloggedon_cred_group.add_argument('-Password', action='store', default=None, dest='password')
 	get_netloggedon_cred_group.add_argument('-Hash', action='store', default=None, dest='hash')
@@ -815,7 +813,7 @@ def powerview_arg_parse(cmd):
 	get_eventlog_parser.add_argument('-NewestFirst', action='store_true', default=True, dest='newest_first')
 	get_eventlog_parser.add_argument('-Export', action='store_true', default=False, dest='export')
 	get_eventlog_parser.add_argument('-Raw', action='store_true', default=False, dest='raw')
-	get_eventlog_parser.add_argument('-Username', action='store', default=None, dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	get_eventlog_parser.add_argument('-Username', action='store', default=None, dest='username')
 	get_eventlog_cred_group = get_eventlog_parser.add_mutually_exclusive_group()
 	get_eventlog_cred_group.add_argument('-Password', action='store', default=None, dest='password')
 	get_eventlog_cred_group.add_argument('-Hash', action='store', default=None, dest='hash')
@@ -832,7 +830,7 @@ def powerview_arg_parse(cmd):
 	get_eventlogchannel_group = get_eventlogchannel_parser.add_mutually_exclusive_group(required=True)
 	get_eventlogchannel_group.add_argument('-Computer', action='store', default=None, dest='computer', type=lambda value: escape_filter_chars_except_asterisk(value))
 	get_eventlogchannel_group.add_argument('-ComputerName', action='store', default=None, dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
-	get_eventlogchannel_parser.add_argument('-Username', action='store', default=None, dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	get_eventlogchannel_parser.add_argument('-Username', action='store', default=None, dest='username')
 	get_eventlogchannel_cred_group = get_eventlogchannel_parser.add_mutually_exclusive_group()
 	get_eventlogchannel_cred_group.add_argument('-Password', action='store', default=None, dest='password')
 	get_eventlogchannel_cred_group.add_argument('-Hash', action='store', default=None, dest='hash')
@@ -849,7 +847,7 @@ def powerview_arg_parse(cmd):
 	get_eventlogpublisher_group = get_eventlogpublisher_parser.add_mutually_exclusive_group(required=True)
 	get_eventlogpublisher_group.add_argument('-Computer', action='store', default=None, dest='computer', type=lambda value: escape_filter_chars_except_asterisk(value))
 	get_eventlogpublisher_group.add_argument('-ComputerName', action='store', default=None, dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
-	get_eventlogpublisher_parser.add_argument('-Username', action='store', default=None, dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	get_eventlogpublisher_parser.add_argument('-Username', action='store', default=None, dest='username')
 	get_eventlogpublisher_cred_group = get_eventlogpublisher_parser.add_mutually_exclusive_group()
 	get_eventlogpublisher_cred_group.add_argument('-Password', action='store', default=None, dest='password')
 	get_eventlogpublisher_cred_group.add_argument('-Hash', action='store', default=None, dest='hash')
@@ -866,7 +864,7 @@ def powerview_arg_parse(cmd):
 	get_netterminalsession_group = get_netterminalsession_parser.add_mutually_exclusive_group(required=True)
 	get_netterminalsession_group.add_argument('-Computer', action='store', const=None, dest='computer', type=lambda value: escape_filter_chars_except_asterisk(value))
 	get_netterminalsession_group.add_argument('-ComputerName', action='store', const=None, dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
-	get_netterminalsession_parser.add_argument('-Username', action='store', default=None, dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	get_netterminalsession_parser.add_argument('-Username', action='store', default=None, dest='username')
 	get_netterminalsession_cred_group = get_netterminalsession_parser.add_mutually_exclusive_group()
 	get_netterminalsession_cred_group.add_argument('-Password', action='store', default=None, dest='password')
 	get_netterminalsession_cred_group.add_argument('-Hash', action='store', default=None, dest='hash')
@@ -884,8 +882,8 @@ def powerview_arg_parse(cmd):
 	get_netprocess_group.add_argument('-ComputerName', action='store', const=None, dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
 	get_netprocess_target_group = get_netprocess_parser.add_mutually_exclusive_group()
 	get_netprocess_target_group.add_argument('-Pid', action='store', dest='pid', type=int)
-	get_netprocess_target_group.add_argument('-Name', action='store', dest='name', type=lambda value: escape_filter_chars_except_asterisk(value))
-	get_netprocess_parser.add_argument('-Username', action='store', default=None, dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	get_netprocess_target_group.add_argument('-Name', action='store', dest='name')
+	get_netprocess_parser.add_argument('-Username', action='store', default=None, dest='username')
 	get_netprocess_cred_group = get_netprocess_parser.add_mutually_exclusive_group()
 	get_netprocess_cred_group.add_argument('-Password', action='store', default=None, dest='password')
 	get_netprocess_cred_group.add_argument('-Hash', action='store', default=None, dest='hash')
@@ -901,7 +899,7 @@ def powerview_arg_parse(cmd):
 	remove_netterminalsession_group = remove_netterminalsession_parser.add_mutually_exclusive_group(required=True)
 	remove_netterminalsession_group.add_argument('-Computer', action='store', const=None, dest='computer', type=lambda value: escape_filter_chars_except_asterisk(value))
 	remove_netterminalsession_group.add_argument('-ComputerName', action='store', const=None, dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
-	remove_netterminalsession_parser.add_argument('-Username', action='store', default=None, dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	remove_netterminalsession_parser.add_argument('-Username', action='store', default=None, dest='username')
 	remove_netterminalsession_cred_group = remove_netterminalsession_parser.add_mutually_exclusive_group()
 	remove_netterminalsession_cred_group.add_argument('-Password', action='store', default=None, dest='password')
 	remove_netterminalsession_cred_group.add_argument('-Hash', action='store', default=None, dest='hash')
@@ -916,13 +914,13 @@ def powerview_arg_parse(cmd):
 	invoke_messagebox_group = invoke_messagebox_parser.add_mutually_exclusive_group(required=True)
 	invoke_messagebox_group.add_argument('-Computer', action='store', const=None, dest='computer', type=lambda value: escape_filter_chars_except_asterisk(value))
 	invoke_messagebox_group.add_argument('-ComputerName', action='store', const=None, dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
-	invoke_messagebox_parser.add_argument('-Username', action='store', default=None, dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	invoke_messagebox_parser.add_argument('-Username', action='store', default=None, dest='username')
 	invoke_messagebox_cred_group = invoke_messagebox_parser.add_mutually_exclusive_group()
 	invoke_messagebox_cred_group.add_argument('-Password', action='store', default=None, dest='password')
 	invoke_messagebox_cred_group.add_argument('-Hash', action='store', default=None, dest='hash')
 	invoke_messagebox_parser.add_argument('-SessionId', action='store', default=None, dest='session_id', type=int)
-	invoke_messagebox_parser.add_argument('-Title', required=True, action='store', default=None, dest='title', type=lambda value: escape_filter_chars_except_asterisk(value))
-	invoke_messagebox_parser.add_argument('-Message', required=True, action='store', default=None, dest='message', type=lambda value: escape_filter_chars_except_asterisk(value))
+	invoke_messagebox_parser.add_argument('-Title', required=True, action='store', default=None, dest='title')
+	invoke_messagebox_parser.add_argument('-Message', required=True, action='store', default=None, dest='message')
 	invoke_messagebox_parser.add_argument('-Server', action='store', dest='server')
 	invoke_messagebox_parser.add_argument('-OutFile', action='store', dest='outfile')
 	invoke_messagebox_parser.add_argument('-TableView', nargs='?', const='default', default='', dest='tableview', help="Format the output as a table. Options: 'md', 'csv'. Defaults to standard table if no value is provided.", type=Helper.parse_tableview)
@@ -934,7 +932,7 @@ def powerview_arg_parse(cmd):
 	invoke_badsuccessor_parser.add_argument('-PrincipalAllowed', action='store', dest='principalallowed', type=lambda value: escape_filter_chars_except_asterisk(value))
 	invoke_badsuccessor_parser.add_argument('-TargetIdentity', action='store', dest='targetidentity', type=lambda value: escape_filter_chars_except_asterisk(value))
 	invoke_badsuccessor_parser.add_argument('-Force', action='store_true', dest='force')
-	invoke_badsuccessor_parser.add_argument('-BaseDN', action='store', dest='basedn', type=lambda value: escape_filter_chars_except_asterisk(value))
+	invoke_badsuccessor_parser.add_argument('-BaseDN', action='store', dest='basedn')
 	invoke_badsuccessor_parser.add_argument('-Server', action='store', dest='server')
 	invoke_badsuccessor_parser.add_argument('-OutFile', action='store', dest='outfile')
 	invoke_badsuccessor_parser.add_argument('-TableView', nargs='?', const='default', default='', dest='tableview', help="Format the output as a table. Options: 'md', 'csv'. Defaults to standard table if no value is provided.", type=Helper.parse_tableview)
@@ -948,7 +946,7 @@ def powerview_arg_parse(cmd):
 	logoff_session_group = logoff_session_parser.add_mutually_exclusive_group(required=True)
 	logoff_session_group.add_argument('-Computer', action='store', const=None, dest='computer', type=lambda value: escape_filter_chars_except_asterisk(value))
 	logoff_session_group.add_argument('-ComputerName', action='store', const=None, dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
-	logoff_session_parser.add_argument('-Username', action='store', default=None, dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	logoff_session_parser.add_argument('-Username', action='store', default=None, dest='username')
 	logoff_session_cred_group = logoff_session_parser.add_mutually_exclusive_group()
 	logoff_session_cred_group.add_argument('-Password', action='store', default=None, dest='password')
 	logoff_session_cred_group.add_argument('-Hash', action='store', default=None, dest='hash')
@@ -965,8 +963,8 @@ def powerview_arg_parse(cmd):
 	stop_netprocess_group.add_argument('-ComputerName', action='store', const=None, dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
 	stop_netprocess_target_group = stop_netprocess_parser.add_mutually_exclusive_group(required=True)
 	stop_netprocess_target_group.add_argument('-Pid', action='store', dest='pid', type=int)
-	stop_netprocess_target_group.add_argument('-Name', action='store', dest='name', type=lambda value: escape_filter_chars_except_asterisk(value))
-	stop_netprocess_parser.add_argument('-Username', action='store', default=None, dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	stop_netprocess_target_group.add_argument('-Name', action='store', dest='name')
+	stop_netprocess_parser.add_argument('-Username', action='store', default=None, dest='username')
 	stop_netprocess_cred_group = stop_netprocess_parser.add_mutually_exclusive_group()
 	stop_netprocess_cred_group.add_argument('-Password', action='store', default=None, dest='password')
 	stop_netprocess_cred_group.add_argument('-Hash', action='store', default=None, dest='hash')
@@ -980,7 +978,7 @@ def powerview_arg_parse(cmd):
 	stop_computer_group = stop_computer_parser.add_mutually_exclusive_group(required=True)
 	stop_computer_group.add_argument('-Computer', action='store', const=None, dest='computer', type=lambda value: escape_filter_chars_except_asterisk(value))
 	stop_computer_group.add_argument('-ComputerName', action='store', const=None, dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
-	stop_computer_parser.add_argument('-Username', action='store', default=None, dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	stop_computer_parser.add_argument('-Username', action='store', default=None, dest='username')
 	stop_computer_cred_group = stop_computer_parser.add_mutually_exclusive_group()
 	stop_computer_cred_group.add_argument('-Password', action='store', default=None, dest='password')
 	stop_computer_cred_group.add_argument('-Hash', action='store', default=None, dest='hash')
@@ -993,7 +991,7 @@ def powerview_arg_parse(cmd):
 	restart_computer_group = restart_computer_parser.add_mutually_exclusive_group(required=True)
 	restart_computer_group.add_argument('-Computer', action='store', const=None, dest='computer', type=lambda value: escape_filter_chars_except_asterisk(value))
 	restart_computer_group.add_argument('-ComputerName', action='store', const=None, dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
-	restart_computer_parser.add_argument('-Username', action='store', default=None, dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	restart_computer_parser.add_argument('-Username', action='store', default=None, dest='username')
 	restart_computer_cred_group = restart_computer_parser.add_mutually_exclusive_group()
 	restart_computer_cred_group.add_argument('-Password', action='store', default=None, dest='password')
 	restart_computer_cred_group.add_argument('-Hash', action='store', default=None, dest='hash')
@@ -1006,7 +1004,7 @@ def powerview_arg_parse(cmd):
 	get_netsession_group = get_netsession_parser.add_mutually_exclusive_group(required=True)
 	get_netsession_group.add_argument('-Computer', action='store', const=None, dest='computer', type=lambda value: escape_filter_chars_except_asterisk(value))
 	get_netsession_group.add_argument('-ComputerName', action='store', const=None, dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
-	get_netsession_parser.add_argument('-Username', action='store', default=None, dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	get_netsession_parser.add_argument('-Username', action='store', default=None, dest='username')
 	get_netsession_cred_group = get_netsession_parser.add_mutually_exclusive_group()
 	get_netsession_cred_group.add_argument('-Password', action='store', default=None, dest='password')
 	get_netsession_cred_group.add_argument('-Hash', action='store', default=None, dest='hash')
@@ -1020,8 +1018,8 @@ def powerview_arg_parse(cmd):
 	# remove-netsession
 	remove_netsession_parser = subparsers.add_parser('Remove-NetSession', exit_on_error=False)
 	remove_netsession_parser.add_argument('-Computer', action='store', required=True, dest='computer', type=lambda value: escape_filter_chars_except_asterisk(value))
-	remove_netsession_parser.add_argument('-TargetSession', action='store', required=True, dest='target_session', type=lambda value: escape_filter_chars_except_asterisk(value))
-	remove_netsession_parser.add_argument('-Username', action='store', default=None, dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	remove_netsession_parser.add_argument('-TargetSession', action='store', required=True, dest='target_session')
+	remove_netsession_parser.add_argument('-Username', action='store', default=None, dest='username')
 	remove_netsession_cred_group = remove_netsession_parser.add_mutually_exclusive_group()
 	remove_netsession_cred_group.add_argument('-Password', action='store', default=None, dest='password')
 	remove_netsession_cred_group.add_argument('-Hash', action='store', default=None, dest='hash')
@@ -1031,13 +1029,14 @@ def powerview_arg_parse(cmd):
 	
 	# get-netservice
 	get_netservice_parser = subparsers.add_parser('Get-NetService', exit_on_error=False)
-	get_netservice_parser.add_argument('-Name', action='store', dest='name', type=lambda value: escape_filter_chars_except_asterisk(value))
+	get_netservice_parser.add_argument('-Name', action='store', dest='name')
 	get_netservice_group = get_netservice_parser.add_mutually_exclusive_group(required=True)
 	get_netservice_group.add_argument('-Computer', action='store', const=None, dest='computer', type=lambda value: escape_filter_chars_except_asterisk(value))
 	get_netservice_group.add_argument('-ComputerName', action='store', const=None, dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
 	get_netservice_status_group = get_netservice_parser.add_mutually_exclusive_group(required=False)
 	get_netservice_status_group.add_argument('-IsRunning', action='store_true', default=False, dest='isrunning')
 	get_netservice_status_group.add_argument('-IsStopped', action='store_true', default=False, dest='isstopped')
+	get_netservice_parser.add_argument('-Server', action='store', dest='server')
 	get_netservice_parser.add_argument('-TableView', nargs='?', const='default', default='', dest='tableview', help="Format the output as a table. Options: 'md', 'csv'. Defaults to standard table if no value is provided.", type=Helper.parse_tableview)
 	get_netservice_parser.add_argument('-Json', action='store_true', default=False, dest='json', help='Output results as JSON')
 	get_netservice_parser.add_argument('-SortBy', action='store', dest='sort_by')
@@ -1090,7 +1089,7 @@ def powerview_arg_parse(cmd):
 	find_localadminaccess_group = find_localadminaccess_parser.add_mutually_exclusive_group()
 	find_localadminaccess_group.add_argument('-Computer', action='store', dest='computer', type=lambda value: escape_filter_chars_except_asterisk(value))
 	find_localadminaccess_group.add_argument('-ComputerName', action='store', dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
-	find_localadminaccess_parser.add_argument('-Username', action='store', dest='username', type=lambda value: escape_filter_chars_except_asterisk(value))
+	find_localadminaccess_parser.add_argument('-Username', action='store', dest='username')
 	find_localadminaccess_parser.add_argument('-Password', action='store', dest='password')
 	find_localadminaccess_parser.add_argument('-Hash', action='store', dest='hash')
 	find_localadminaccess_parser.add_argument('-NoResolve', action='store_true', default=False, dest='no_resolve')
@@ -1377,9 +1376,9 @@ def powerview_arg_parse(cmd):
 	add_domainobjectacl_parser = subparsers.add_parser('Add-DomainObjectAcl', aliases=['Add-ObjectAcl'], exit_on_error=False)
 	add_domainobjectacl_parser.add_argument('-TargetIdentity', action='store', required=True, const=None, dest='targetidentity', type=lambda value: escape_filter_chars_except_asterisk(value))
 	add_domainobjectacl_parser.add_argument('-PrincipalIdentity', action='store', required=True, const=None, dest='principalidentity', type=lambda value: escape_filter_chars_except_asterisk(value))
-	add_domainobjectacl_parser.add_argument('-Rights', action='store',  dest='rights', choices=['immutable','fullcontrol', 'resetpassword', 'writemembers', 'dcsync'], nargs='?', default='fullcontrol', type=str.lower)
-	add_domainobjectacl_parser.add_argument('-RightGUID', action='store', dest='rights_guid', type = str.lower)
-	add_domainobjectacl_parser.add_argument('-ACEType', action='store', dest='ace_type', choices=['allowed', 'denied'], nargs='?', default='allowed', type = str.lower)
+	add_domainobjectacl_parser.add_argument('-Rights', action='store', dest='rights', choices=['immutable','fullcontrol', 'resetpassword', 'writemembers', 'dcsync'], nargs='?', const='fullcontrol', default='fullcontrol', type=str.lower)
+	add_domainobjectacl_parser.add_argument('-RightGUID', action='store', dest='rights_guid', type=str.lower)
+	add_domainobjectacl_parser.add_argument('-ACEType', action='store', dest='ace_type', choices=['allowed', 'denied'], nargs='?', const='allowed', default='allowed', type=str.lower)
 	add_domainobjectacl_parser.add_argument('-Inheritance', action='store_true', dest='inheritance', default=False)
 	add_domainobjectacl_parser.add_argument('-Server', action='store', dest='server')
 	add_domainobjectacl_parser.add_argument('-OutFile', action='store', dest='outfile')
@@ -1399,9 +1398,9 @@ def powerview_arg_parse(cmd):
 	remove_domainobjectacl_parser = subparsers.add_parser('Remove-DomainObjectAcl', aliases=['Remove-ObjectAcl'], exit_on_error=False)
 	remove_domainobjectacl_parser.add_argument('-TargetIdentity', action='store', required=True, const=None, dest='targetidentity', type=lambda value: escape_filter_chars_except_asterisk(value))
 	remove_domainobjectacl_parser.add_argument('-PrincipalIdentity', action='store', required=True, const=None, dest='principalidentity', type=lambda value: escape_filter_chars_except_asterisk(value))
-	remove_domainobjectacl_parser.add_argument('-Rights', action='store',  dest='rights', choices=['immutable', 'fullcontrol', 'resetpassword', 'writemembers', 'dcsync'], nargs='?', default='fullcontrol', type=str.lower)
-	remove_domainobjectacl_parser.add_argument('-RightGUID', action='store', dest='rights_guid', type = str.lower)
-	remove_domainobjectacl_parser.add_argument('-ACEType', action='store', dest='ace_type', choices=['allowed', 'denied'], nargs='?', default='allowed', type = str.lower)
+	remove_domainobjectacl_parser.add_argument('-Rights', action='store', dest='rights', choices=['immutable', 'fullcontrol', 'resetpassword', 'writemembers', 'dcsync'], nargs='?', const='fullcontrol', default='fullcontrol', type=str.lower)
+	remove_domainobjectacl_parser.add_argument('-RightGUID', action='store', dest='rights_guid', type=str.lower)
+	remove_domainobjectacl_parser.add_argument('-ACEType', action='store', dest='ace_type', choices=['allowed', 'denied'], nargs='?', const='allowed', default='allowed', type=str.lower)
 	remove_domainobjectacl_parser.add_argument('-Inheritance', action='store_true', dest='inheritance', default=False)
 	remove_domainobjectacl_parser.add_argument('-Server', action='store', dest='server')
 	remove_domainobjectacl_parser.add_argument('-OutFile', action='store', dest='outfile')
@@ -1412,7 +1411,7 @@ def powerview_arg_parse(cmd):
 	add_domaincomputer_group = add_domaincomputer_parser.add_mutually_exclusive_group(required=True)
 	add_domaincomputer_group.add_argument('-ComputerPass', action='store', const=None, dest='computerpass')
 	add_domaincomputer_group.add_argument('-NoPassword', action='store_true', default=False, dest='no_password')
-	add_domaincomputer_parser.add_argument('-BaseDN', action='store', default=None, const=None, dest='basedn', type=lambda value: escape_filter_chars_except_asterisk(value))
+	add_domaincomputer_parser.add_argument('-BaseDN', action='store', default=None, const=None, dest='basedn')
 	add_domaincomputer_parser.add_argument('-Server', action='store', dest='server')
 	add_domaincomputer_parser.add_argument('-OutFile', action='store', dest='outfile')
 
@@ -1421,7 +1420,7 @@ def powerview_arg_parse(cmd):
 	add_domaingmsa_parser.add_argument('-Identity', action='store', dest='identity', required=True, type=parse_identity_list)
 	add_domaingmsa_parser.add_argument('-PrincipalsAllowedToRetrieveManagedPassword', action='store', dest='principals_allowed_to_retrieve_managed_password', type=lambda value: escape_filter_chars_except_asterisk(value))
 	add_domaingmsa_parser.add_argument('-DNSHostName', action='store', dest='dnshostname', type=lambda value: escape_filter_chars_except_asterisk(value))
-	add_domaingmsa_parser.add_argument('-BaseDN', action='store', dest='basedn', type=lambda value: escape_filter_chars_except_asterisk(value))
+	add_domaingmsa_parser.add_argument('-BaseDN', action='store', dest='basedn')
 	add_domaingmsa_parser.add_argument('-Server', action='store', dest='server')
 	add_domaingmsa_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	add_domaingmsa_parser.add_argument('-OutFile', action='store', dest='outfile')
@@ -1440,7 +1439,7 @@ def powerview_arg_parse(cmd):
 	add_domaindmsa_parser.add_argument('-PrincipalsAllowedToRetrieveManagedPassword', action='store', dest='principals_allowed_to_retrieve_managed_password', type=lambda value: escape_filter_chars_except_asterisk(value))
 	add_domaindmsa_parser.add_argument('-DNSHostName', action='store', dest='dnshostname', type=lambda value: escape_filter_chars_except_asterisk(value))
 	add_domaindmsa_parser.add_argument('-Hidden', action='store_true', dest='hidden', default=False)
-	add_domaindmsa_parser.add_argument('-BaseDN', action='store', dest='basedn', type=lambda value: escape_filter_chars_except_asterisk(value))
+	add_domaindmsa_parser.add_argument('-BaseDN', action='store', dest='basedn')
 	add_domaindmsa_parser.add_argument('-Server', action='store', dest='server')
 	add_domaindmsa_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	add_domaindmsa_parser.add_argument('-OutFile', action='store', dest='outfile')
@@ -1458,7 +1457,7 @@ def powerview_arg_parse(cmd):
 	add_domaindnsrecord_parser.add_argument('-RecordName', action='store', required=True, dest='recordname')
 	add_domaindnsrecord_parser.add_argument('-RecordAddress', action='store', required=True, dest='recordaddress')
 	base_group = add_domaindnsrecord_parser.add_mutually_exclusive_group()
-	base_group.add_argument('-BaseDN', action='store', dest='basedn', type=lambda value: escape_filter_chars_except_asterisk(value))
+	base_group.add_argument('-BaseDN', action='store', dest='basedn')
 	base_group.add_argument('-Legacy', action='store_true', default=False, dest='legacy')
 	base_group.add_argument('-Forest', action='store_true', default=False, dest='forest')
 	add_domaindnsrecord_parser.add_argument('-NoCache', action='store_true', default=False, dest='no_cache')
@@ -1469,7 +1468,7 @@ def powerview_arg_parse(cmd):
 	add_domainuser_parser = subparsers.add_parser('Add-DomainUser', aliases=['Add-ADUser'], exit_on_error=False)
 	add_domainuser_parser.add_argument('-UserName', action='store', default=None, required=True, const=None, dest='username')
 	add_domainuser_parser.add_argument('-Password', action='store', default=None, required=True, const=None, dest='password')
-	add_domainuser_parser.add_argument('-BaseDN', action='store', default=None, const=None, dest='basedn', type=lambda value: escape_filter_chars_except_asterisk(value))
+	add_domainuser_parser.add_argument('-BaseDN', action='store', default=None, const=None, dest='basedn')
 	add_domainuser_parser.add_argument('-Server', action='store', dest='server')
 	add_domainuser_parser.add_argument('-OutFile', action='store', dest='outfile')
 
@@ -1477,7 +1476,7 @@ def powerview_arg_parse(cmd):
 	add_domaingroup_parser = subparsers.add_parser('Add-DomainGroup', aliases=['Add-ADGroup'], exit_on_error=False)
 	add_domaingroup_parser.add_argument('-Identity', action='store', required=True, default=None, const=None, dest='identity', type=parse_identity_list)
 	add_domaingroup_parser.add_argument('-Method', action='store', default='ldap', const=None, dest='method', choices=['ldap', 'samr'], type=str.lower)
-	add_domaingroup_parser.add_argument('-BaseDN', action='store', default=None, const=None, dest='basedn', type=lambda value: escape_filter_chars_except_asterisk(value))
+	add_domaingroup_parser.add_argument('-BaseDN', action='store', default=None, const=None, dest='basedn')
 	add_domaingroup_parser.add_argument('-Server', action='store', dest='server')
 	add_domaingroup_parser.add_argument('-OutFile', action='store', dest='outfile')
 
@@ -1490,7 +1489,7 @@ def powerview_arg_parse(cmd):
 	# remove domain computer
 	remove_domaincomputer_parser = subparsers.add_parser('Remove-DomainComputer', aliases=['Remove-ADComputer'], exit_on_error=False)
 	remove_domaincomputer_parser.add_argument('-ComputerName', action='store', required=True, const=None, dest='computername', type=lambda value: escape_filter_chars_except_asterisk(value))
-	remove_domaincomputer_parser.add_argument('-BaseDN', action='store', default=None, const=None, dest='basedn', type=lambda value: escape_filter_chars_except_asterisk(value))
+	remove_domaincomputer_parser.add_argument('-BaseDN', action='store', default=None, const=None, dest='basedn')
 	remove_domaincomputer_parser.add_argument('-Server', action='store', dest='server')
 	remove_domaincomputer_parser.add_argument('-OutFile', action='store', dest='outfile')
 
@@ -1528,7 +1527,7 @@ def powerview_arg_parse(cmd):
 	remove_domaindnsrecord_parser.add_argument('-ZoneName', action='store', dest='zonename')
 	remove_domaindnsrecord_parser.add_argument('-RecordName', action='store', required=True, dest='recordname', type=lambda value: escape_filter_chars_except_asterisk(value))
 	base_group = remove_domaindnsrecord_parser.add_mutually_exclusive_group()
-	base_group.add_argument('-BaseDN', action='store', dest='basedn', type=lambda value: escape_filter_chars_except_asterisk(value))
+	base_group.add_argument('-BaseDN', action='store', dest='basedn')
 	base_group.add_argument('-Legacy', action='store_true', default=False, dest='legacy')
 	base_group.add_argument('-Forest', action='store_true', default=False, dest='forest')
 	remove_domaindnsrecord_parser.add_argument('-NoCache', action='store_true', default=False, dest='no_cache')
@@ -1595,7 +1594,7 @@ def powerview_arg_parse(cmd):
 	action_group.add_argument('-Clear', action='store_true', dest='clear')
 	action_group.add_argument('-List', action='store_true', dest='list')
 	set_shadowcred_parser.add_argument('-DeviceId', action='store', dest='deviceid')
-	set_shadowcred_parser.add_argument('-Export', action='store', dest='export', choices=['PFX', 'PEM', 'NONE'], default='PFX')
+	set_shadowcred_parser.add_argument('-Export', action='store', dest='export', choices=['PFX', 'PEM', 'NONE'], default='PFX', type=str.upper)
 	set_shadowcred_parser.add_argument('-CertOutFile', action='store', dest='cert_outfile')
 	set_shadowcred_password_group = set_shadowcred_parser.add_mutually_exclusive_group()
 	set_shadowcred_password_group.add_argument('-PfxPassword', action='store', dest='pfx_password')
@@ -1637,8 +1636,8 @@ def powerview_arg_parse(cmd):
 	add_gplink_parser = subparsers.add_parser('Add-GPLink', exit_on_error=False)
 	add_gplink_parser.add_argument('-GUID', action='store', required=True, const=None, dest='guid')
 	add_gplink_parser.add_argument('-TargetIdentity', action='store', required=True, const=None, dest='targetidentity')
-	add_gplink_parser.add_argument('-LinkEnabled', action='store', dest='link_enabled', default="Yes", choices=["Yes","No"])
-	add_gplink_parser.add_argument('-Enforced', action='store', dest='enforced', default="No", choices=["Yes","No"])
+	add_gplink_parser.add_argument('-LinkEnabled', action='store', dest='link_enabled', default="Yes", choices=["Yes","No"], type=str.title)
+	add_gplink_parser.add_argument('-Enforced', action='store', dest='enforced', default="No", choices=["Yes","No"], type=str.title)
 	add_gplink_parser.add_argument('-TargetSearchBase', action='store', dest='targetsearchbase')
 	add_gplink_parser.add_argument('-GPOSearchBase', action='store', dest='gposearchbase')
 	add_gplink_parser.add_argument('-Server', action='store', dest='server')
@@ -1683,11 +1682,21 @@ def powerview_arg_parse(cmd):
 
 	# Register plugin commands
 	if _plugin_registry:
+		disabled_plugins = getattr(_plugin_registry, 'disabled_plugins', set())
+		plugin_sources = getattr(_plugin_registry, 'plugin_sources', {})
+		disabled_cmds = set()
+		for src in disabled_plugins:
+			for c in plugin_sources.get(src, {}).get('commands', ()):
+				disabled_cmds.add(c.casefold())
 		for cmd_name, cmd_info in _plugin_registry.commands.items():
+			if cmd_name.casefold() in disabled_cmds:
+				continue
 			plugin_parser = subparsers.add_parser(cmd_name, exit_on_error=False)
+			declared = set()
 			for arg in cmd_info["args"]:
 				if isinstance(arg, dict):
 					name = arg["name"]
+					declared.add(name.casefold())
 					dest = name.lstrip('-').lower().replace('-', '_')
 					kwargs = {"dest": dest}
 					for key in ("type", "action", "nargs", "default", "choices", "help"):
@@ -1695,14 +1704,24 @@ def powerview_arg_parse(cmd):
 							kwargs[key] = arg[key]
 					plugin_parser.add_argument(name, **kwargs)
 				else:
+					declared.add(arg.casefold())
 					dest = arg.lstrip('-').lower().replace('-', '_')
 					plugin_parser.add_argument(arg, action='store', dest=dest)
-			plugin_parser.add_argument('-OutFile', action='store', dest='outfile')
-			plugin_parser.add_argument('-TableView', nargs='?', const='default', default='', dest='tableview', type=Helper.parse_tableview)
-			plugin_parser.add_argument('-SortBy', action='store', dest='sort_by')
-			plugin_parser.add_argument('-NoCache', action='store_true', dest='no_cache')
-			plugin_parser.add_argument('-NoVulnCheck', action='store_true', dest='no_vuln_check')
-			plugin_parser.add_argument('-Raw', action='store_true', dest='raw')
+			for flag_name, flag_kwargs in (
+				('-OutFile', {'action': 'store', 'dest': 'outfile'}),
+				('-TableView', {'nargs': '?', 'const': 'default', 'default': '', 'dest': 'tableview', 'type': Helper.parse_tableview}),
+				('-SortBy', {'action': 'store', 'dest': 'sort_by'}),
+				('-Select', {'action': 'store', 'dest': 'select', 'type': Helper.parse_select}),
+				('-Where', {'action': 'store', 'dest': 'where'}),
+				('-Count', {'action': 'store_true', 'dest': 'count'}),
+				('-NoWrap', {'action': 'store_true', 'default': False, 'dest': 'nowrap'}),
+				('-Server', {'action': 'store', 'dest': 'server'}),
+				('-NoCache', {'action': 'store_true', 'dest': 'no_cache'}),
+				('-NoVulnCheck', {'action': 'store_true', 'dest': 'no_vuln_check'}),
+				('-Raw', {'action': 'store_true', 'dest': 'raw'}),
+			):
+				if flag_name.casefold() not in declared:
+					plugin_parser.add_argument(flag_name, **flag_kwargs)
 
 	cmd = list(cmd)
 	if cmd:
@@ -1713,11 +1732,12 @@ def powerview_arg_parse(cmd):
 		args, unknown = parser.parse_known_args(cmd)
 		
 		if unknown:
+			assigned_positional = False
 			for unk in unknown:
 				if unk.startswith('-'):
 					print(f"Unrecognized argument: {unk}", file=sys.stderr)
 					return None
-				else:
+				if not assigned_positional:
 					if hasattr(args, 'identity'):
 						args.identity = parse_identity_list(unk)
 					elif hasattr(args, 'objectsid'):
@@ -1729,18 +1749,27 @@ def powerview_arg_parse(cmd):
 					else:
 						print(f"Unrecognized argument: {unk}", file=sys.stderr)
 						return None
-					return args
-			return parser.parse_args(cmd)
+					assigned_positional = True
+				else:
+					print(f"Unrecognized argument: {unk}", file=sys.stderr)
+					return None
 
 		if hasattr(args, 'hash') and args.hash:
-			parsed_hash = parse_hashes(args.hash)
+			try:
+				parsed_hash = parse_hashes(args.hash)
+			except ValueError as e:
+				print(f"[{cmd[0] if cmd else 'PowerView'}] {e}", file=sys.stderr)
+				return None
 			args.lmhash = parsed_hash['lmhash']
 			args.nthash = parsed_hash['nthash']
 			args.auth_aes_key = parsed_hash['auth_aes_key']
 
 		if hasattr(args, 'username') and args.username:
 			parsed_username = parse_username(args.username)
-			args.domain = parsed_username['domain']
+			if parsed_username['domain']:
+				args.domain = parsed_username['domain']
+			elif not hasattr(args, 'domain'):
+				args.domain = None
 			args.username = parsed_username['username']
 
 		if hasattr(args, 'identity') and args.identity:
@@ -1758,15 +1787,6 @@ def powerview_arg_parse(cmd):
 		else:
 			msg = str(e)
 			module_name = cmd[0] if cmd else "Unknown"
-			for action in parser._subparsers._actions:
-				if hasattr(action, '_name_parser_map'):
-					sub = action._name_parser_map.get(module_name) or action._name_parser_map.get(module_name.casefold())
-					if sub:
-						for name, s in action._name_parser_map.items():
-							if s is sub and name != module_name and '-' in name:
-								module_name = name
-								break
-					break
 			if "required" in msg:
 				parts = msg.split(":")
 				if len(parts) > 1:

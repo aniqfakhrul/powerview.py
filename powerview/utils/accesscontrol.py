@@ -8,10 +8,6 @@ from powerview.modules.ldapattack import ACE_FLAGS, OBJECT_ACE_FLAGS, SIMPLE_PER
 
 class AccessControl:
 	@staticmethod
-	def get_default_sd():
-		return AccessControl.create_empty_sd()
-
-	@staticmethod
 	def create_empty_sd(
 		owner_sid: str='S-1-5-32-544', 
 		control: int=32772,
@@ -59,7 +55,7 @@ class AccessControl:
 		for PERM in SIMPLE_PERMISSIONS:
 			if (fsr & PERM.value) == PERM.value:
 				_perms.append(PERM.name)
-				fsr = fsr & (not PERM.value)
+				fsr &= ~PERM.value
 		for PERM in ACCESS_MASK:
 			if fsr & PERM.value:
 				_perms.append(PERM.name)
@@ -69,10 +65,14 @@ class AccessControl:
 	def get_user_sid(secDesc):
 		sids = []
 		if not secDesc:
-			return
+			return sids
 
-		for dacl in ldaptypes.SR_SECURITY_DESCRIPTOR(data=secDesc)['Dacl']['Data']:
-			sids.append(dacl['Ace']['Sid'].formatCanonical())
+		sd = ldaptypes.SR_SECURITY_DESCRIPTOR(data=secDesc)
+		dacl = sd['Dacl']
+		if not dacl or 'Data' not in dacl.fields:
+			return sids
+		for dacl_ace in dacl['Data']:
+			sids.append(dacl_ace['Ace']['Sid'].formatCanonical())
 		return sids
 		
 	@staticmethod
@@ -89,7 +89,8 @@ class AccessControl:
 			security_info['GroupSid'] = sd['GroupSid'].formatCanonical()
 
 		try:
-			dacl_data = sd['Dacl']['Data']
+			dacl = sd['Dacl']
+			dacl_data = dacl['Data'] if dacl and hasattr(dacl, '__getitem__') else []
 			aces = []
 			for ace_obj in dacl_data:
 				ace_type_name = ace_obj['TypeName']
@@ -98,7 +99,7 @@ class AccessControl:
 											"ACCESS_ALLOWED_OBJECT_ACE", "ACCESS_DENIED_OBJECT_ACE",
 											"SYSTEM_AUDIT_ACE", "SYSTEM_ALARM_ACE",
 											"SYSTEM_AUDIT_OBJECT_ACE", "SYSTEM_ALARM_OBJECT_ACE"]:
-					logging.debug(f"[SMBClient: get_file_info] Skipping unhandled ACE type: {ace_type_name}")
+					logging.debug(f"[AccessControl] Skipping unhandled ACE type: {ace_type_name}")
 					continue
 
 				trustee_sid_str = ace_obj['Ace']['Sid'].formatCanonical()
@@ -145,11 +146,10 @@ class AccessControl:
 			security_info['Dacl'] = aces
 			return security_info
 		except Exception as e:
-			logging.error(f"[SMBClient: get_file_info] Error parsing security descriptor: {e}")
+			logging.error(f"[AccessControl] Error parsing security descriptor: {e}")
 			import traceback
-			logging.debug(f"[SMBClient: get_file_info] Traceback: {traceback.format_exc()}")
-			if 'security_info' not in locals(): security_info = {}
-			if 'Dacl' not in security_info : security_info['Dacl'] = []
+			logging.debug(f"[AccessControl] Traceback: {traceback.format_exc()}")
+			security_info.setdefault('Dacl', [])
 			return security_info
 
 	@staticmethod
@@ -194,6 +194,17 @@ class AccessControl:
 		return sd
 
 	@staticmethod
+	def _ensure_dacl(sd):
+		if not sd['Dacl'] or not hasattr(sd['Dacl'], 'aces'):
+			acl = ldaptypes.ACL()
+			acl['AclRevision'] = 4
+			acl['Sbz1'] = 0
+			acl['Sbz2'] = 0
+			acl.aces = []
+			sd['Dacl'] = acl
+		return sd['Dacl']
+
+	@staticmethod
 	def add_allow_ace(
 		secDesc: bytes,
 		sid: str,
@@ -207,7 +218,8 @@ class AccessControl:
 		ace_flags = 0x00
 		if inherit:
 			ace_flags = ACE_FLAGS.CONTAINER_INHERIT_ACE.value + ACE_FLAGS.OBJECT_INHERIT_ACE.value
-		sd['Dacl'].aces.append(
+		dacl = AccessControl._ensure_dacl(sd)
+		dacl.aces.append(
 			AccessControl.create_ace(
 				sid,
 				mask,
@@ -232,7 +244,8 @@ class AccessControl:
 		ace_flags = 0x00
 		if inherit:
 			ace_flags = ACE_FLAGS.CONTAINER_INHERIT_ACE.value + ACE_FLAGS.OBJECT_INHERIT_ACE.value
-		sd['Dacl'].aces.append(
+		dacl = AccessControl._ensure_dacl(sd)
+		dacl.aces.append(
 			AccessControl.create_ace(
 				sid,
 				mask,
@@ -254,36 +267,27 @@ class AccessControl:
 		if isinstance(secDesc, list):
 			secDesc = b''.join(secDesc)
 		sd.fromString(secDesc)
-		
+
+		if not sd['Dacl'] or not hasattr(sd['Dacl'], 'aces'):
+			return sd.getData(), 0
+
 		aces_to_remove = []
 		for ace in sd['Dacl'].aces:
-			ace_sid = ace['Ace']['Sid'].formatCanonical()
-			ace_mask = ace['Ace']['Mask']['Mask']
+			ace_body = ace['Ace']
+			if 'Sid' not in ace_body.fields or 'Mask' not in ace_body.fields:
+				continue
+			ace_sid = ace_body['Sid'].formatCanonical()
+			ace_mask = ace_body['Mask']['Mask']
 			ace_type_val = ace['AceType']
-			
+
 			if ace_sid == sid:
 				if mask is None or ace_mask == mask:
 					if ace_type is None or ace_type_val == ace_type:
 						aces_to_remove.append(ace)
-		
+
 		for ace in aces_to_remove:
 			sd['Dacl'].aces.remove(ace)
-		
-		sd = AccessControl.sort_dacl_aces(sd)
-		
-		return sd.getData(), len(aces_to_remove)
 
-	@staticmethod
-	def fix_dacl_ordering(secDesc: bytes):
-		"""
-		Fix the ordering of ACEs in an existing DACL to match Windows canonical order.
-		This is useful for cleaning up DACLs that may have been created with incorrect ordering.
-		"""
-		sd = ldaptypes.SR_SECURITY_DESCRIPTOR()
-		if isinstance(secDesc, list):
-			secDesc = b''.join(secDesc)
-		sd.fromString(secDesc)
-		
 		sd = AccessControl.sort_dacl_aces(sd)
-		
-		return sd.getData()
+
+		return sd.getData(), len(aces_to_remove)

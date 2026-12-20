@@ -1,7 +1,7 @@
 from impacket.structure import Structure
 import socket
-from struct import unpack, pack
-import dns
+from struct import unpack
+import dns.resolver
 import datetime
 
 STORED_ADDR = {}
@@ -18,9 +18,11 @@ RECORD_TYPE_MAPPING = {
 }
 
 class DNS_UTIL:
+    @staticmethod
     def get_next_serial(dnsserver, dc, zone, tcp, timeout=15):
         dnsresolver = dns.resolver.Resolver()
         dnsresolver.timeout = timeout
+        dnsresolver.lifetime = timeout
         if dnsserver:
             server = dnsserver
         else:
@@ -29,13 +31,13 @@ class DNS_UTIL:
         try:
             socket.inet_aton(server)
             dnsresolver.nameservers = [server]
-            
-        except socket.error:
+        except (socket.error, TypeError):
             pass
-        res = dnsresolver.resolve(zone, 'SOA',tcp=tcp)
+        res = dnsresolver.resolve(zone, 'SOA', tcp=tcp)
         for answer in res:
             return answer.serial + 1
 
+    @staticmethod
     def new_record(rtype, serial, recordaddress):
         nr = DNS_RECORD()
         nr['Type'] = rtype
@@ -47,6 +49,7 @@ class DNS_UTIL:
         nr['Data'].fromCanonical(recordaddress)
         return nr
 
+    @staticmethod
     def relative_name(recordname, zonename):
         name = (recordname or '').strip().rstrip('.')
         zone = zonename.rstrip('.').lower()
@@ -56,10 +59,12 @@ class DNS_UTIL:
             name = name[:-(len(zone) + 1)]
         return name
 
+    @staticmethod
     def is_node_dn(value):
         lowered = (value or '').lower()
         return lowered.startswith('dc=') and ',cn=microsoftdns,' in lowered
 
+    @staticmethod
     def a_records(stored):
         records = []
         for index, raw in enumerate(stored):
@@ -68,17 +73,14 @@ class DNS_UTIL:
                 records.append((index, record, DNS_RPC_RECORD_A(record['Data']).formatCanonical()))
         return records
 
+    @staticmethod
     def parse_record_data(record):
         rd = {}
-        rtype = None
-        address = None
-        tstime = None
-        record_data = None
         rtype = RECORD_TYPE_MAPPING.get(record['Type'])
 
         if not rtype:
             rd['RecordType'] = "Unsupported"
-            return
+            return rd
 
         rd['RecordType'] = rtype
 

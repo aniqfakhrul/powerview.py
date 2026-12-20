@@ -7,11 +7,11 @@ except ImportError:
     import readline
 
 COMMANDS = {
-    'Clear-Cache':[''],
+    'Clear-Cache':[],
     'Login-As':['-Username','-Password','-Domain','-Hash'],
     'Get-Domain':['-Identity','-Properties', '-LDAPFilter','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
-    'ConvertFrom-SID':['-ObjectSID','-Server', '-Outfile', '-NoCache'],
-    'ConvertFrom-UACValue':['-Value','-TableView', '-Json','-Outfile'],
+    'ConvertFrom-SID':['-ObjectSID','-Server', '-OutFile', '-NoCache'],
+    'ConvertFrom-UACValue':['-Value','-TableView', '-Json','-OutFile'],
     'Get-DomainController':['-Identity','-ResolveSIDs','-SearchBase','-LDAPFilter','-Properties','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
     'Get-DomainDNSZone':['-Identity','-Legacy','-Forest','-Properties','-SearchBase','-Server','-Select','-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy','-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
     'Get-DomainDNSRecord':['-ZoneName','-Identity','-Legacy','-Forest','-RecordType','-Properties','-SearchBase','-Server','-Select','-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
@@ -35,8 +35,8 @@ COMMANDS = {
     'Get-DomainGPO':['-Identity','-Properties','-LDAPFilter','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
     'Get-DomainGPOLocalGroup':['-Identity','-LDAPFilter','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile'],
     'Get-GPOLocalGroup':['-Identity','-LDAPFilter','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile'],
-    'Get-DomainGPOSettings':['-Identity','-Properties','-LDAPFilter','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
-    'Get-GPOSettings':['-Identity','-Properties','-LDAPFilter','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
+    'Get-DomainGPOSettings':['-Identity','-Properties','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
+    'Get-GPOSettings':['-Identity','-Properties','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
     'Get-DomainOU':['-Identity','-Properties','-SearchBase','-LDAPFilter','-Server','-Select','-GPLink', '-Writable', '-ResolveGPLink', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
     'Get-DomainGroup':['-Identity','-Properties','-LDAPFilter','-SearchBase','-MemberIdentity','-AdminCount','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy','-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
     'Get-DomainGroupMember':['-Identity','-LDAPFilter','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
@@ -51,17 +51,17 @@ COMMANDS = {
     'Get-DomainTrustKey':['-Identity','-Properties','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
     'Get-TrustKey':['-Identity','-Properties','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
     'Get-DomainUser':['-Identity','-Properties','-LDAPFilter','-SearchBase','-Server','-Select','-Enabled','-Disabled','-RBCD', '-ShadowCred', '-Unconstrained','-PassNotRequired','-PreAuthNotRequired','-AllowDelegation','-DisallowDelegation','-AdminCount','-LockedOut','-PassExpired','-TrustedToAuth','-SPN','-MemberOf','-Department','-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
-    'Get-LocalUser':['-Computer','-ComputerName', '-Identity', '-Select','-Enabled','-Disabled', '-Server', '-Count', '-OutFile', '-TableView', '-Json', '-SortBy'],
-    'Get-NamedPipes':['-Name','-Computer','-ComputerName', '-Timeout', '-MaxThreads', '-Server', '-NoWrap', '-Count', '-TableView', '-Json', '-OutFile'],
-    'Get-NetShare':['-Computer','-ComputerName','-TableView', '-Json','-Server', '-NoWrap', '-Count', '-OutFile'],
+    'Get-LocalUser':['-Computer','-ComputerName', '-Identity', '-Select', '-Server', '-Count', '-OutFile', '-TableView', '-Json', '-SortBy'],
+    'Get-NamedPipes':['-Name','-Computer','-ComputerName', '-Timeout', '-MaxThreads', '-Server', '-Count', '-TableView', '-Json', '-OutFile'],
+    'Get-NetShare':['-Computer','-ComputerName','-TableView', '-Json','-Server', '-Count', '-OutFile'],
     'Get-NetSession':['-Computer','-ComputerName','-Username','-Password','-Hash','-Server', '-Count', '-OutFile', '-TableView', '-Json', '-SortBy'],
     'Get-NetTerminalSession':['-Computer','-ComputerName','-Username','-Password','-Hash','-Server', '-Count', '-OutFile', '-TableView', '-Json', '-SortBy'],
     'qwinsta':['-Computer','-ComputerName','-Username','-Password','-Hash','-Server', '-Count', '-OutFile', '-TableView', '-Json', '-SortBy'],
-    'Remove-NetTerminalSession':['-Computer','-ComputerName','-SessionId','-Username','-Password','-Hash','-Server', '-Count', '-OutFile', '-TableView', '-SortBy'],
+    'Remove-NetTerminalSession':['-Computer','-ComputerName','-SessionId','-Username','-Password','-Hash','-Server', '-Count', '-OutFile', '-TableView'],
     'Get-NetProcess':['-Computer','-ComputerName','-Pid','-Name','-Username','-Password','-Hash','-Server', '-Count', '-OutFile', '-TableView', '-Json', '-SortBy'],
     'tasklist':['-Computer','-ComputerName','-Pid','-Name','-Username','-Password','-Hash','-Server', '-Count', '-OutFile', '-TableView', '-Json', '-SortBy'],
-    'Stop-NetProcess':['-Computer','-ComputerName','-Pid','-Name','-Username','-Password','-Hash','-Server', '-OutFile', '-TableView', '-SortBy'],
-    'taskkill':['-Computer','-ComputerName','-Pid','-Name','-Username','-Password','-Hash','-Server', '-OutFile', '-TableView', '-SortBy'],
+    'Stop-NetProcess':['-Computer','-ComputerName','-Pid','-Name','-Username','-Password','-Hash','-Server', '-Count', '-OutFile', '-TableView'],
+    'taskkill':['-Computer','-ComputerName','-Pid','-Name','-Username','-Password','-Hash','-Server', '-Count', '-OutFile', '-TableView'],
     'Get-NetComputerInfo':['-Computer','-ComputerName','-Username','-Password','-Hash','-Server', '-Count', '-OutFile', '-TableView', '-Json', '-SortBy'],
     'Get-NetLoggedOn':['-Computer','-ComputerName','-Username','-Password','-Hash','-Server', '-Count', '-OutFile', '-TableView', '-Json', '-SortBy'],
     'Get-EventLog':['-Computer','-ComputerName','-Channel','-EventId','-LogonType','-TargetUser','-MaxEvents','-NewestFirst','-Export','-Raw','-Username','-Password','-Hash','-Server','-Count','-NoWrap','-TableView', '-Json','-SortBy','-OutFile'],
@@ -69,40 +69,40 @@ COMMANDS = {
     'Get-EventLogPublisher':['-Computer','-ComputerName','-Username','-Password','-Hash','-Server','-Count','-NoWrap','-TableView', '-Json','-SortBy','-OutFile'],
     'Get-RegLoggedOn':['-Computer','-ComputerName','-Server', '-Count', '-OutFile', '-TableView', '-Json', '-SortBy'],
     'Get-NetService':['-Name','-Computer','-ComputerName','-IsRunning','-IsStopped','-Server', '-Count', '-OutFile', '-TableView', '-Json', '-SortBy'],
-    'Find-LocalAdminAccess':['-Computer','-ComputerName','-Username','-Password','-Hash','-NoResolve','-Server', '-Count', '-OutFile', '-TableView', '-Json'],
-    'Invoke-ASREPRoast':['-Identity', '-SearchBase', '-NoCache', '-Server', '-Select', '-NoWrap', '-OutFile', '-TableView', '-Json', '-SortBy', '-NoCache'],
-    'Invoke-Kerberoast':['-Identity', '-Opsec','-LDAPFilter','-Server', '-Select', '-NoWrap', '-OutFile', '-TableView', '-Json', '-SortBy', '-NoCache'],
+    'Find-LocalAdminAccess':['-Computer','-ComputerName','-Username','-Password','-Hash','-NoResolve','-Server', '-Count', '-OutFile', '-TableView', '-Json', '-NoCache'],
+    'Invoke-ASREPRoast':['-Identity', '-SearchBase', '-NoCache', '-Server', '-Select', '-Count', '-NoWrap', '-OutFile', '-TableView', '-Json', '-SortBy'],
+    'Invoke-Kerberoast':['-Identity', '-Opsec','-LDAPFilter','-Server', '-Select', '-Where', '-Count', '-NoWrap', '-OutFile', '-TableView', '-Json', '-SortBy', '-NoCache'],
     'Invoke-PrinterBug':['-Target', '-Listener', '-Server', '-OutFile', '-TableView', '-Json', '-Select', '-Where', '-SortBy', '-Count', '-NoWrap'],
     'Invoke-DFSCoerce':['-Target', '-Listener', '-Server', '-OutFile', '-TableView', '-Json', '-Select', '-Where', '-SortBy', '-Count', '-NoWrap'],
-    'Invoke-MessageBox':['-Computer','-ComputerName','-SessionId','-Title','-Message','-Username','-Password','-Hash','-Server', '-OutFile', '-TableView', '-SortBy'],
-    'Invoke-BadSuccessor':['-DMSAName', '-PrincipalAllowed', '-TargetIdentity', '-Force', '-BaseDN', '-Server','-NoCache', '-TableView', '-Json', '-OutFile', '-Count', '-NoWrap', '-NoDelete'],
-    'Invoke-DMSASync':['-DMSAName', '-PrincipalAllowed', '-TargetIdentity', '-Force', '-BaseDN', '-Server','-NoCache', '-TableView', '-Json', '-OutFile', '-Count', '-NoWrap', '-NoDelete'],
-    'Get-ExchangeServer':['-Identity','-Properties','-LDAPFilter','-SearchBase','-TableView', '-Json', '-SortBy','-Server','-Select','-Count','-NoWrap','-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
-    'Get-ExchangeMailbox':['-Identity','-Properties','-LDAPFilter','-SearchBase','-TableView', '-Json', '-SortBy','-Server','-Select','-Count','-NoWrap','-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
-    'Get-ExchangeDatabase':['-Identity','-Properties','-LDAPFilter','-SearchBase','-TableView', '-Json', '-SortBy','-Server','-Select','-Count','-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
-    'Unlock-ADAccount':['-Identity','-SearchBase', '-Server', '-Outfile', '-NoCache'],
+    'Invoke-MessageBox':['-Computer','-ComputerName','-SessionId','-Title','-Message','-Username','-Password','-Hash','-Server', '-Count', '-OutFile', '-TableView'],
+    'Invoke-BadSuccessor':['-DMSAName', '-PrincipalAllowed', '-TargetIdentity', '-Force', '-BaseDN', '-Server','-NoCache', '-TableView', '-Json', '-OutFile', '-Count', '-NoDelete'],
+    'Invoke-DMSASync':['-DMSAName', '-PrincipalAllowed', '-TargetIdentity', '-Force', '-BaseDN', '-Server','-NoCache', '-TableView', '-Json', '-OutFile', '-Count', '-NoDelete'],
+    'Get-ExchangeServer':['-Identity','-Properties','-LDAPFilter','-SearchBase','-TableView', '-Json', '-SortBy','-Server','-Select','-Where','-Count','-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
+    'Get-ExchangeMailbox':['-Identity','-Properties','-SearchBase','-TableView', '-Json', '-SortBy','-Server','-Select','-Where','-Count','-NoWrap','-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
+    'Get-ExchangeDatabase':['-Identity','-Properties','-SearchBase','-TableView', '-Json', '-SortBy','-Server','-Select','-Where','-Count','-NoWrap','-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
+    'Unlock-ADAccount':['-Identity','-SearchBase', '-Server', '-OutFile', '-NoCache'],
     'Enable-RDP':['-Computer', '-NoVerify', '-DisableRestrictedAdmin'],
     'Disable-RDP':['-Computer', '-NoVerify'],
     'Enable-ShadowRDP':['-Computer'],
     'Disable-ShadowRDP':['-Computer'],
-    'Enable-ADAccount':['-Identity','-SearchBase', '-Server', '-Outfile', '-NoCache'],
-    'Disable-ADAccount':['-Identity','-SearchBase', '-Server', '-Outfile', '-NoCache'],
+    'Enable-ADAccount':['-Identity','-SearchBase', '-Server', '-OutFile', '-NoCache'],
+    'Disable-ADAccount':['-Identity','-SearchBase', '-Server', '-OutFile', '-NoCache'],
     'Enable-EFSRPC':['-Computer', '-Port'],
     'Get-DomainObject':['-Identity','-Properties','-IncludeDeleted','-Deleted','-LDAPFilter','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-NoCache', '-NoVulnCheck', '-TableView', '-Json', '-SortBy','-OutFile', '-Raw'],
-    'Get-ADObject':['-Identity','-Properties','-IncludeDeleted','-Deleted','-LDAPFilter','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-Raw'],
+    'Get-ADObject':['-Identity','-Properties','-IncludeDeleted','-Deleted','-LDAPFilter','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-NoCache', '-NoVulnCheck', '-TableView', '-Json', '-SortBy', '-OutFile', '-Raw'],
     'Remove-NetSession':['-Computer','-TargetSession','-Username','-Password','-Hash','-Server', '-OutFile', '-Count'],
-    'Remove-DomainObject':['-Identity','-BaseDN','-Legacy','-Forest','-NoCache','-Server','-OutFile'],
+    'Remove-DomainObject':['-Identity','-SearchBase','-Server','-OutFile'],
     'Remove-ADObject':['-Identity','-SearchBase','-Server','-OutFile'],
     'Remove-NetService':['-Computer','-Name'],
-    'Stop-Computer':['-Computer','-ComputerName','-Username','-Password','-Hash','-Server', '-OutFile', '-TableView', '-SortBy'],
-    'Shutdown-Computer':['-Computer','-ComputerName','-Username','-Password','-Hash','-Server', '-OutFile', '-TableView', '-SortBy'],
-    'Restart-Computer':['-Computer','-ComputerName','-Username','-Password','-Hash','-Server', '-OutFile', '-TableView', '-SortBy'],
-    'Reboot-Computer':['-Computer','-ComputerName','-Username','-Password','-Hash','-Server', '-OutFile', '-TableView', '-SortBy'],
-    'Logoff-Session':['-Computer','-ComputerName','-SessionId','-Username','-Password','-Hash','-Server', '-OutFile', '-TableView', '-SortBy'],
+    'Stop-Computer':['-Computer','-ComputerName','-Username','-Password','-Hash','-Server', '-OutFile', '-TableView'],
+    'Shutdown-Computer':['-Computer','-ComputerName','-Username','-Password','-Hash','-Server', '-OutFile', '-TableView'],
+    'Restart-Computer':['-Computer','-ComputerName','-Username','-Password','-Hash','-Server', '-OutFile', '-TableView'],
+    'Reboot-Computer':['-Computer','-ComputerName','-Username','-Password','-Hash','-Server', '-OutFile', '-TableView'],
+    'Logoff-Session':['-Computer','-ComputerName','-SessionId','-Username','-Password','-Hash','-Server', '-Count', '-OutFile', '-TableView'],
     'Get-DomainObjectOwner':['-Identity','-LDAPFilter','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
-    'Get-ObjectOwner':['-Identity','-ResolveSID','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy','-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
+    'Get-ObjectOwner':['-Identity','-LDAPFilter','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy','-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
     'Get-DomainObjectAcl':['-IncludeACEIdentity','-Identity','-LDAPFilter','-SearchBase','-Server','-SecurityIdentifier','-ResolveGUIDs','-Depth','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
-    'Get-ObjectAcl':['-Identity','-LDAPFilter','-SearchBase','-Server','-ResolveGUIDs','-SecurityIdentifier','-Depth','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
+    'Get-ObjectAcl':['-IncludeACEIdentity','-Identity','-LDAPFilter','-SearchBase','-Server','-ResolveGUIDs','-SecurityIdentifier','-Depth','-Select', '-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
     'Get-DomainComputer':['-Identity','-Properties','-ResolveSIDs','-LDAPFilter','-SearchBase','-Server','-Select','-Enabled','-Disabled','-Wks','-Srvs','-Obsolete','-Unconstrained','-TrustedToAuth', '-LAPS', '-BitLocker', '-RBCD', '-ShadowCred','-SPN','-GMSAPassword','-Pre2K','-Printers','-ExcludeDCs','-IncludeIP','-Where', '-Count', '-NoWrap', '-TableView', '-Json', '-SortBy', '-OutFile', '-NoCache', '-NoVulnCheck', '-Raw'],
     'Add-DomainComputer':['-ComputerName','-ComputerPass','-NoPassword','-BaseDN','-Server', '-OutFile'],
     'Add-DomainDMSA':['-Identity','-PrincipalsAllowedToRetrieveManagedPassword','-DNSHostName','-Hidden','-SupersededAccount','-BaseDN','-Server', '-NoWrap', '-OutFile'],
@@ -110,9 +110,10 @@ COMMANDS = {
     'Add-DomainGMSA':['-Identity','-PrincipalsAllowedToRetrieveManagedPassword','-DNSHostName','-BaseDN','-Server', '-NoWrap', '-OutFile'],
     'Add-GMSA':['-Identity','-PrincipalsAllowedToRetrieveManagedPassword','-DNSHostName','-BaseDN','-Server', '-NoWrap', '-OutFile'],
     'Add-DomainDNSRecord':['-ZoneName','-RecordName','-RecordAddress','-BaseDN','-Legacy','-Forest','-NoCache','-Server', '-OutFile'],
-    'Add-ADComputer':['-ComputerName','-ComputerPass','-NoPassword','-Server', '-OutFile'],
+    'Add-ADComputer':['-ComputerName','-ComputerPass','-NoPassword','-BaseDN','-Server', '-OutFile'],
     'Add-DomainUser':['-UserName','-Password','-BaseDN','-Server', '-OutFile'],
     'Add-DomainGroup':['-Identity','-Method','-BaseDN','-Server', '-OutFile'],
+    'Add-ADGroup':['-Identity','-Method','-BaseDN','-Server', '-OutFile'],
     'Add-ADUser':['-UserName','-Password','-BaseDN','-Server', '-OutFile'],
     'Remove-DomainUser':['-Identity','-Server', '-OutFile'],
     'Remove-ADUser':['-Identity','-Server', '-OutFile'],
@@ -120,30 +121,30 @@ COMMANDS = {
     'Remove-DMSA':['-Identity','-SearchBase','-Server', '-OutFile'],
     'Remove-DomainGMSA':['-Identity','-SearchBase','-Server', '-OutFile'],
     'Remove-GMSA':['-Identity','-SearchBase','-Server', '-OutFile'],
-    'Remove-DomainCATemplate':['-Identity','-Properties','-SearchBase','-Server','-Select','-Where', '-Count', '-NoWrap', '-OutFile'],
-    'Remove-CATemplate':['-Identity','-Properties','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-OutFile'],
+    'Remove-DomainCATemplate':['-Identity','-SearchBase','-Server','-Select','-Where', '-Count', '-NoWrap', '-OutFile'],
+    'Remove-CATemplate':['-Identity','-SearchBase','-Server','-Select', '-Where', '-Count', '-NoWrap', '-OutFile'],
     'Remove-DomainComputer':['-ComputerName','-BaseDN','-Server', '-OutFile'],
-    'Remove-ADComputer':['-ComputerName','-Server','-OutFile'],
+    'Remove-ADComputer':['-ComputerName','-BaseDN','-Server','-OutFile'],
     'Add-DomainGroupMember':['-Identity','-Members','-Server','-OutFile'],
     'Add-GroupMember':['-Identity','-Members','-Server', '-OutFile'],
     'Remove-DomainGroupMember':['-Identity','-Members','-Server', '-OutFile'],
     'Remove-GroupMember':['-Identity','-Members','-Server', '-OutFile'],
-    'Add-DomainObjectAcl':['-PrincipalIdentity','-TargetIdentity','-Rights','-RightsGUID','-Inheritance','-ACEType','-Server','-OutFile'],
-    'Add-ObjectAcl':['-PrincipalIdentity','-TargetIdentity','-Rights','-RightsGUID','-Inheritance','-ACEType','-Server','-OutFile'],
+    'Add-DomainObjectAcl':['-PrincipalIdentity','-TargetIdentity','-Rights','-RightGUID','-Inheritance','-ACEType','-Server','-OutFile'],
+    'Add-ObjectAcl':['-PrincipalIdentity','-TargetIdentity','-Rights','-RightGUID','-Inheritance','-ACEType','-Server','-OutFile'],
     'Add-DomainOU':['-Identity','-ProtectedFromAccidentalDeletion','-BaseDN','-Server','-OutFile'],
     'Add-OU':['-Identity','-ProtectedFromAccidentalDeletion','-BaseDN','-Server','-OutFile'],
     'Add-DomainGPO':['-Identity','-Description','-LinkTo','-BaseDN','-Server','-OutFile'],
-    'Add-GPO':['-Identity','-Description','-ProtectedFromAccidentalDeletion','-BaseDN','-Server','-OutFile'],
+    'Add-GPO':['-Identity','-Description','-LinkTo','-BaseDN','-Server','-OutFile'],
     'Remove-DomainOU':['-Identity','-DistinguishedName','-Server','-OutFile'],
     'Remove-OU':['-Identity','-DistinguishedName','-Server','-OutFile'],
     'Set-DomainObjectAcl':['-TargetIdentity','-ACEIndex','-ACEFingerprint','-DACLFingerprint','-AccessMask','-ACEType','-ACEFlags','-Server','-OutFile'],
     'Set-ObjectAcl':['-TargetIdentity','-ACEIndex','-ACEFingerprint','-DACLFingerprint','-AccessMask','-ACEType','-ACEFlags','-Server','-OutFile'],
-    'Remove-DomainObjectAcl':['-PrincipalIdentity','-TargetIdentity','-Rights','-RightsGUID','-Inheritance','-ACEType','-Server','-OutFile'],
-    'Remove-ObjectAcl':['-PrincipalIdentity','-TargetIdentity','-Rights','-RightsGUID','-Inheritance','-ACEType','-Server','-OutFile'],
+    'Remove-DomainObjectAcl':['-PrincipalIdentity','-TargetIdentity','-Rights','-RightGUID','-Inheritance','-ACEType','-Server','-OutFile'],
+    'Remove-ObjectAcl':['-PrincipalIdentity','-TargetIdentity','-Rights','-RightGUID','-Inheritance','-ACEType','-Server','-OutFile'],
     'Set-DomainObject':['-Identity','-Clear','-Set','-Append','-Remove','-SearchBase','-Server','-OutFile'],
-    'Set-ADObject':['-Identity','-Clear','-Set','-Append','-SearchBase','-Server','-OutFile'],
+    'Set-ADObject':['-Identity','-Clear','-Set','-Append','-Remove','-SearchBase','-Server','-OutFile'],
     'Set-DomainObjectDN':['-Identity','-DestinationDN','-SearchBase','-Server','-OutFile'],
-    'Set-ADObjectDN':['-Identity','-DistinguishedName','-SearchBase','-Server','-OutFile'],
+    'Set-ADObjectDN':['-Identity','-DestinationDN','-SearchBase','-Server','-OutFile'],
     'Set-DomainDNSRecord':['-ZoneName','-RecordName','-RecordAddress','-OldAddress','-Server', '-OutFile'],
     'Remove-DomainDNSRecord':['-ZoneName','-RecordName','-BaseDN','-Legacy','-Forest','-NoCache','-Server', '-OutFile'],
     'Disable-DomainDNSRecord':['-ZoneName','-RecordName','-Server', '-OutFile'],
@@ -165,7 +166,7 @@ COMMANDS = {
     'Remove-ShadowCred':['-Identity','-DeviceId','-All','-DRS','-SearchBase','-Server','-OutFile'],
     'Set-DomainObjectOwner':['-TargetIdentity','-PrincipalIdentity','-SearchBase','-Server','-OutFile'],
     'Set-ObjectOwner':['-TargetIdentity','-PrincipalIdentity','-SearchBase','-Server','-OutFile'],
-    'Set-NetService':['-Computer','-Name','-DisplayName','-Path','-Password','-ServiceType','-StartType','-DelayedStart'],
+    'Set-NetService':['-Computer','-Name','-DisplayName','-Path','-Password','-ServiceType','-StartType','-DelayedStart','-ErrorControl','-ServiceStartName'],
     'Start-NetService':['-Computer','-Name'],
     'Stop-NetService':['-Computer','-Name'],
     'Add-GPLink':['-GUID','-TargetIdentity','-LinkEnabled','-Enforced','-TargetSearchBase','-GPOSearchBase','-Server','-OutFile'],
@@ -173,11 +174,11 @@ COMMANDS = {
     'history':['-Last','-Unique','-NoNumber'],
     'Dump-Schema':['-Text', '-OutFile'],
     'Dump-ServerInfo':['-Text', '-OutFile'],
-    'get_pool_stats':'',
-    'whoami':'',
-    'clear':'',
-    'exit':'',
-    'Get-Plugin':[''],
+    'get_pool_stats':[],
+    'whoami':[],
+    'clear':[],
+    'exit':[],
+    'Get-Plugin':['-OutFile'],
     'Enable-Plugin':['-Name'],
     'Disable-Plugin':['-Name'],
 }
@@ -196,6 +197,9 @@ class Completer(object):
     def __init__(self, schema_provider=None):
         self.schema_provider = schema_provider
         self._property_matches = []
+        self._path_matches = []
+        self._cached_schema_id = None
+        self._cached_property_names = []
 
     def _property_names(self):
         if self.schema_provider is None:
@@ -204,8 +208,12 @@ class Completer(object):
         attributes = getattr(schema, 'attribute_types', None)
         if not attributes:
             return []
-        names = [info.name[0] for info in attributes.values() if info.name]
-        return sorted(set(names), key=str.casefold)
+        schema_id = id(schema)
+        if schema_id != self._cached_schema_id:
+            names = [info.name[0] for info in attributes.values() if info.name]
+            self._cached_property_names = sorted(set(names), key=str.casefold)
+            self._cached_schema_id = schema_id
+        return self._cached_property_names
 
     def _complete_properties(self, text, right):
         quote = text[:1] if text.startswith(('"', "'")) else ''
@@ -232,8 +240,12 @@ class Completer(object):
     def _listdir(self, root):
         "List directory 'root' appending the path separator to subdirs."
         res = []
-        for name in os.listdir(root):
-            path = os.path.join(root, name)
+        try:
+            entries = os.listdir(os.path.expanduser(root))
+        except OSError:
+            return res
+        for name in entries:
+            path = os.path.join(os.path.expanduser(root), name)
             if os.path.isdir(path):
                 name += os.sep
             res.append(name)
@@ -243,13 +255,14 @@ class Completer(object):
         "Perform completion of filesystem path."
         if not path:
             return self._listdir('.')
+        expanded = os.path.expanduser(path)
         dirname, rest = os.path.split(path)
         tmp = dirname if dirname else '.'
         res = [os.path.join(dirname, p)
                 for p in self._listdir(tmp) if p.startswith(rest)]
-        if len(res) > 1 or not os.path.exists(path):
+        if len(res) > 1 or not os.path.exists(expanded):
             return res
-        if os.path.isdir(path):
+        if os.path.isdir(expanded):
             return [os.path.join(path, p) for p in self._listdir(path)]
         return [path + ' ']
 
@@ -291,9 +304,10 @@ class Completer(object):
                 return self._property_matches[state][replacement_offset:] if state < len(self._property_matches) else None
 
             if prev_token in file_related_flags:
-                path_prefix = text if text else None
-                results = self._complete_path(path_prefix)
-                return results[state][replacement_offset:] if state < len(results) else None
+                if state == 0:
+                    path_prefix = text if text else None
+                    self._path_matches = self._complete_path(path_prefix)
+                return self._path_matches[state][replacement_offset:] if state < len(self._path_matches) else None
 
             if text.startswith('-') or not text:
                 available_flags = [arg for arg in COMMANDS[full_cmd] if arg.casefold() not in used_flags]

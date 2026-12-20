@@ -18,8 +18,10 @@ class TSHandler:
 		# Retreive session list
 		with TSTS.TermSrvEnumeration(self.__smbConnection, self.__target_ip, self.__doKerberos) as lsm:
 			handle = lsm.hRpcOpenEnum()
-			rsessions = lsm.hRpcGetEnumResult(handle, Level=1)['ppSessionEnumResult']
-			lsm.hRpcCloseEnum(handle)
+			try:
+				rsessions = lsm.hRpcGetEnumResult(handle, Level=1)['ppSessionEnumResult']
+			finally:
+				lsm.hRpcCloseEnum(handle)
 			self.sessions = {}
 			for i in rsessions:
 				sess = i['SessionInfo']['SessionEnum_Level1']
@@ -42,7 +44,8 @@ class TSHandler:
 					for SessionId in self.sessions:
 						resp = termsrv.hRpcGetClientData(SessionId)
 						if resp is not None:
-							self.sessions[SessionId]['RemoteIp']       = resp['ppBuff']['ClientAddress']
+							if resp['ppBuff']['ClientAddress'] and not self.sessions[SessionId]['RemoteIp']:
+								self.sessions[SessionId]['RemoteIp'] = resp['ppBuff']['ClientAddress']
 							self.sessions[SessionId]['ClientName']     = resp['ppBuff']['ClientName']
 							if len(resp['ppBuff']['UserName']) and not len(self.sessions[SessionId]['Username']):
 								self.sessions[SessionId]['Username']   = resp['ppBuff']['UserName']
@@ -113,7 +116,7 @@ class TSHandler:
 					"Username": userName,
 					"ID": str(i),
 					"State": self.sessions[i]['state'],
-					"Desktop": DESKTOP_STATES[self.sessions[i]['flags']],
+					"Desktop": DESKTOP_STATES.get(self.sessions[i].get('flags'), str(self.sessions[i].get('flags', ''))),
 					"ConnectTime": connectTime,
 					"DisconnectTime": disconnectTime,
 					"ClientName": self.sessions[i]['ClientName'],
@@ -128,6 +131,11 @@ class TSHandler:
 
 	def lookupSids(self):
 		# Slightly modified code from lookupsid.py
+		sids = list(self.sids.keys())
+		if not sids:
+			return
+		dce = None
+		policyHandle = None
 		try:
 			stringbinding = r'ncacn_np:%s[\pipe\lsarpc]' % self.__target_ip
 			rpctransport = transport.DCERPCTransportFactory(stringbinding)
@@ -139,29 +147,37 @@ class TSHandler:
 			dce.connect()
 
 			dce.bind(lsat.MSRPC_UUID_LSAT)
-			sids = list(self.sids.keys())
-			if len(sids) > 32:
-				sids = sids[:32] # TODO in future update
 			resp = lsad.hLsarOpenPolicy2(dce, MAXIMUM_ALLOWED | lsat.POLICY_LOOKUP_NAMES)
 			policyHandle = resp['PolicyHandle']
-			try:
-				resp = lsat.hLsarLookupSids(dce, policyHandle, sids, lsat.LSAP_LOOKUP_LEVEL.LsapLookupWksta)
-			except DCERPCException as e:
-				if str(e).find('STATUS_SOME_NOT_MAPPED') >= 0:
-					resp = e.get_packet()
-				else: 
-					raise
-			for sid, item in zip(sids,resp['TranslatedNames']['Names']):
-				# if item['Use'] != SID_NAME_USE.SidTypeUnknown:
-				domainIndex = item['DomainIndex']
-				if domainIndex == -1: # Unknown domain
-					self.sids[sid] = '{}\\{}'.format('???', item['Name'])
-				elif domainIndex >= 0:
-					name = '{}\\{}'.format(resp['ReferencedDomains']['Domains'][item['DomainIndex']]['Name'], item['Name'])
-					self.sids[sid] = name
-			dce.disconnect()
-		except:
+			for offset in range(0, len(sids), 32):
+				chunk = sids[offset:offset + 32]
+				try:
+					resp = lsat.hLsarLookupSids(dce, policyHandle, chunk, lsat.LSAP_LOOKUP_LEVEL.LsapLookupWksta)
+				except DCERPCException as e:
+					if str(e).find('STATUS_SOME_NOT_MAPPED') >= 0:
+						resp = e.get_packet()
+					else:
+						raise
+				for sid, item in zip(chunk, resp['TranslatedNames']['Names']):
+					domainIndex = item['DomainIndex']
+					if domainIndex == -1:  # Unknown domain
+						self.sids[sid] = '{}\\{}'.format('???', item['Name'])
+					elif domainIndex >= 0:
+						name = '{}\\{}'.format(resp['ReferencedDomains']['Domains'][domainIndex]['Name'], item['Name'])
+						self.sids[sid] = name
+		except Exception:
 			logging.debug(traceback.format_exc())
+		finally:
+			if policyHandle is not None and dce is not None:
+				try:
+					lsad.hLsarClose(dce, policyHandle)
+				except Exception:
+					pass
+			if dce is not None:
+				try:
+					dce.disconnect()
+				except Exception:
+					pass
 
 	def sidToUser(self, sid):
 		if sid[:2] == 'S-' and sid in self.sids:
@@ -188,26 +204,28 @@ class TSHandler:
 				self.get_session_list()
 				self.enumerate_sessions_config()
 				
+				pid_filter = str(pid) if pid is not None else None
 				for procInfo in r:
-					if pid is not None and pid not in str(procInfo['UniqueProcessId']):
+					if pid_filter is not None and str(procInfo['UniqueProcessId']) != pid_filter:
 						continue
 					if name is not None and name.lower() not in procInfo['ImageName'].lower():
 						continue
 					
 					sessId = procInfo['SessionId']
+					session = self.sessions.get(sessId, {})
 					fullUserName = ''
-					if len(self.sessions[sessId]['Domain']):
-						fullUserName += self.sessions[sessId]['Domain'] + '\\'
-					if len(self.sessions[sessId]['Username']):
-						fullUserName += self.sessions[sessId]['Username']
+					if session.get('Domain'):
+						fullUserName += session['Domain'] + '\\'
+					if session.get('Username'):
+						fullUserName += session['Username']
 					
 					entry = {
 						"attributes": {
 							"ImageName": procInfo['ImageName'],
 							"PID": procInfo['UniqueProcessId'],
 							"SessionID": procInfo['SessionId'],
-							"SessionName": self.sessions[sessId]['SessionName'],
-							"State": self.sessions[sessId]['state'],
+							"SessionName": session.get('SessionName', ''),
+							"State": session.get('state', ''),
 							"SessionUser": fullUserName,
 							"SID": self.sidToUser(procInfo['pSid']),
 							"MemUsage": f"{procInfo['WorkingSetSize']//1000:,} K"
@@ -249,19 +267,19 @@ class TSHandler:
 				else:
 					pidList = [pid]
 
-				for pid in pidList:
-					logging.warning(f'Terminating PID: {pid} ...')
+				all_succeeded = True
+				for target_pid in pidList:
+					logging.warning(f'Terminating PID: {target_pid} ...')
 					try:
-						if legacy.hRpcWinStationTerminateProcess(handle, pid)['ErrorCode']:
-							return True
-						else:
-							return False
+						if not legacy.hRpcWinStationTerminateProcess(handle, target_pid)['ErrorCode']:
+							all_succeeded = False
 					except Exception as e:
 						if self.__stack_trace:
 							raise
-						logging.error(f'Error terminating pid: {pid}')
+						logging.error(f'Error terminating pid: {target_pid}')
 						logging.error(str(e))
-						return False
+						all_succeeded = False
+				return all_succeeded
 		except SessionError:
 			logging.warning("RDP is probably not enabled, cannot perform taskkill.")
 			return False
@@ -269,48 +287,6 @@ class TSHandler:
 			if self.__stack_trace:
 				raise
 			logging.error(f'Error killing process: {e}')
-			return False
-
-	def do_tscon(self):
-		options = self.__options
-		try:
-			with TSTS.TermSrvSession(self.__smbConnection, self.__target_ip, self.__doKerberos) as TSSession:
-				try:
-					session_handle = None
-					logging.debug('Connecting SessionID %d to %d ...' % (options.source, options.dest))
-					try:
-						session_handle = TSSession.hRpcOpenSession(options.source)
-					except Exception as e:
-						if self.__stack_trace:
-							raise
-						if e.error_code == 0x80070002:
-							logging.error('Could not find source SessionID: %d' % options.source)
-						else:
-							logging.error(str(e))
-						return False
-					if TSSession.hRpcConnect(hSession = session_handle,
-											TargetSessionId = options.dest,
-											Password = options.password)['ErrorCode'] == 0:
-						return True
-					else:
-						return False
-				except Exception as e:
-					if self.__stack_trace:
-						raise
-					if e.error_code == 0x80070002:
-						logging.error('Could not find destination SessionID: %d' % options.dest)
-					elif e.error_code == 0x8007139f:
-						logging.error('Session in the invalid state. Did you mean %d -> %d?' % (options.dest, options.source))
-					else:
-						logging.error(str(e))
-					return False
-		except SessionError:
-			logging.warning("RDP is probably not enabled, cannot perform tscon.")
-			return False
-		except Exception as e:
-			if self.__stack_trace:
-				raise
-			logging.error(f'Error connecting session: {e}')
 			return False
 
 	def do_tsdiscon(self, session_id):
@@ -326,13 +302,14 @@ class TSHandler:
 				except Exception as e:
 					if self.__stack_trace:
 						raise
-					return False
-					if e.error_code == 1:
+					err_code = getattr(e, 'error_code', None)
+					if err_code == 1:
 						logging.error('Maybe it is already disconnected?')
-					elif e.error_code == 0x80070002:
+					elif err_code == 0x80070002:
 						logging.error('Could not find SessionID: %d' % session_id)
 					else:
 						logging.error(str(e))
+					return False
 		except SessionError:
 			logging.warning("RDP is probably not enabled, cannot perform tsdiscon.")
 			return False
@@ -354,13 +331,14 @@ class TSHandler:
 					else:
 						return False
 				except Exception as e:
-					if e.error_code == 0x10000000:
+					err_code = getattr(e, 'error_code', None)
+					if err_code == 0x10000000:
 						return True
-					return False
-					if e.error_code == 0x80070002:
+					if err_code == 0x80070002:
 						logging.error('Could not find SessionID: %d' % session_id)
 					else:
 						logging.error(str(e))
+					return False
 		except SessionError:
 			logging.warning("RDP is probably not enabled, cannot perform logoff.")
 			return False
@@ -373,7 +351,7 @@ class TSHandler:
 	def do_shutdown(self, logoff=False, shutdown=False, reboot=False, poweroff=False):
 		if not logoff and not shutdown and not reboot and not poweroff:
 			logging.error('No shutdown flags provided')
-			return
+			return False
 		
 		try:
 			with TSTS.LegacyAPI(self.__smbConnection, self.__target_ip, self.__doKerberos) as legacy:
@@ -399,8 +377,8 @@ class TSHandler:
 				except Exception as e:
 					if self.__stack_trace:
 						raise
-					return False
 					logging.error(str(e))
+					return False
 		except SessionError:
 			logging.warning("RDP is probably not enabled, cannot perform shutdown.")
 			return False
@@ -501,10 +479,11 @@ class TSHandler:
 				except Exception as e:
 					if str(e).find('ERROR_SUCCESS') >= 0:
 						return None, True
-					elif e.error_code == 0x80070002:
+					elif getattr(e, 'error_code', None) == 0x80070002:
 						logging.error(f'Could not find SessionID: {session_id}')
 					else:
 						logging.error(str(e))
+					return None, False
 		except SessionError:
 			logging.warning("RDP is probably not enabled, cannot perform messagebox.")
 			return None, False

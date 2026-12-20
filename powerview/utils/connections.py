@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 from powerview.utils.session import session_lock, session_locked, share_session_lock
 from impacket.smbconnection import SMBConnection, SessionError
-from impacket.smb3structs import FILE_READ_DATA, FILE_WRITE_DATA
-from impacket.dcerpc.v5 import samr, epm, transport, rpcrt, rprn, srvs, wkst, scmr, drsuapi
-from impacket.dcerpc.v5.rpcrt import DCERPCException, RPC_C_AUTHN_WINNT, RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_AUTHN_GSS_NEGOTIATE
+from impacket.dcerpc.v5 import samr, epm, transport
+from impacket.dcerpc.v5.rpcrt import RPC_C_AUTHN_WINNT, RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_AUTHN_GSS_NEGOTIATE
 from impacket.dcerpc.v5.dtypes import NULL
 from impacket.spnego import SPNEGO_NegTokenResp
 from impacket.uuid import uuidtup_to_bin
@@ -12,7 +11,7 @@ from impacket.examples.ntlmrelayx.servers.httprelayserver import HTTPRelayServer
 from impacket.examples.ntlmrelayx.clients.ldaprelayclient import LDAPRelayClient
 from impacket.examples.ntlmrelayx.utils.config import NTLMRelayxConfig
 from impacket.examples.ntlmrelayx.utils.targetsutils import TargetsProcessor
-from impacket.ntlm import NTLMAuthChallenge, NTLMSSP_AV_FLAGS, AV_PAIRS, NTLMAuthNegotiate, NTLMSSP_NEGOTIATE_SIGN, NTLMSSP_NEGOTIATE_ALWAYS_SIGN, NTLMAuthChallengeResponse, NTLMSSP_NEGOTIATE_KEY_EXCH, NTLMSSP_NEGOTIATE_VERSION, NTLMSSP_NEGOTIATE_UNICODE
+from impacket.ntlm import NTLMAuthChallenge, NTLMAuthNegotiate, NTLMSSP_NEGOTIATE_SIGN, NTLMSSP_NEGOTIATE_ALWAYS_SIGN, NTLMAuthChallengeResponse, NTLMSSP_NEGOTIATE_KEY_EXCH, NTLMSSP_NEGOTIATE_VERSION, NTLMSSP_NEGOTIATE_UNICODE
 from impacket.nt_errors import STATUS_SUCCESS, STATUS_ACCESS_DENIED
 from impacket.dcerpc.v5.dcomrt import DCOMConnection
 from impacket.dcerpc.v5.dcom import wmi
@@ -574,21 +573,15 @@ class SMBConnectionPool(ConnectionPool):
 			try:
 				if entry.is_alive(force_check=True):
 					entry.mark_used()
-					# logging.debug(f"SMB connection alive for host: {host}")
 				else:
-					dead_hosts.append(host)
+					dead_hosts.append((host, entry))
 					logging.debug(f"[SMBConnectionPool] {self._pool_type} SMB connection dead during keep-alive for host: {host}")
 			except Exception as e:
-				dead_hosts.append(host)
+				dead_hosts.append((host, entry))
 				logging.debug(f"[SMBConnectionPool] {self._pool_type} SMB keep-alive error for host {host}: {str(e)}")
 		
-		if dead_hosts:
-			with self._pool_lock:
-				for host in dead_hosts:
-					if host in self._pool:
-						entry = self._pool.pop(host)
-						entry.close()
-						logging.debug(f"[SMBConnectionPool] {self._pool_type} removed dead SMB connection for host: {host}")
+		for host, entry in dead_hosts:
+			self.remove_connection(host, expected=entry)
 	
 	def get_connection(self, host, connection_factory, show_exceptions=True):
 		"""
@@ -610,6 +603,7 @@ class SMBConnectionPool(ConnectionPool):
 			raise ConnectionError(f"Too many recent failed SMB connection attempts to host {host}")
 
 		# Check for existing live connection (lock held briefly, no I/O)
+		stale_entry = None
 		with self._pool_lock:
 			if host in self._pool:
 				entry = self._pool[host]
@@ -619,9 +613,10 @@ class SMBConnectionPool(ConnectionPool):
 					logging.debug(f"[SMBConnectionPool] {self._pool_type} reusing existing SMB connection for host: {host}")
 					return entry.connection
 				else:
-					entry.close()
-					del self._pool[host]
+					stale_entry = self._pool.pop(host)
 					logging.debug(f"[SMBConnectionPool] {self._pool_type} removed dead SMB connection for host: {host}")
+		if stale_entry is not None:
+			stale_entry.close()
 
 		# Factory call outside the lock — may block on TCP connect/auth
 		try:
@@ -634,6 +629,8 @@ class SMBConnectionPool(ConnectionPool):
 			return None
 
 		# Re-acquire lock to insert the new connection
+		discarded = []
+		selected = new_connection
 		with self._pool_lock:
 			if host in self._pool:
 				existing = self._pool[host]
@@ -641,62 +638,45 @@ class SMBConnectionPool(ConnectionPool):
 					existing.mark_used()
 					self._pool.move_to_end(host)
 					logging.debug(f"[SMBConnectionPool] {self._pool_type} discarding duplicate SMB connection for host: {host}")
-					try:
-						if hasattr(new_connection, 'close'):
-							new_connection.close()
-					except Exception:
-						pass
-					return existing.connection
+					discarded.append(new_connection)
+					selected = existing.connection
 				else:
-					existing.close()
-					del self._pool[host]
+					discarded.append(self._pool.pop(host))
 
-			if len(self._pool) >= self.max_connections:
-				oldest_host, oldest_entry = self._pool.popitem(last=False)
-				oldest_entry.close()
-				logging.debug(f"[SMBConnectionPool] {self._pool_type} evicted oldest SMB connection for host: {oldest_host}")
+			if selected is new_connection:
+				if len(self._pool) >= self.max_connections:
+					oldest_host, oldest_entry = self._pool.popitem(last=False)
+					discarded.append(oldest_entry)
+					logging.debug(f"[SMBConnectionPool] {self._pool_type} evicted oldest SMB connection for host: {oldest_host}")
 
-			entry = SMBConnectionEntry(new_connection, host)
-			entry.mark_used()
-			self._pool[host] = entry
+				entry = SMBConnectionEntry(new_connection, host)
+				entry.mark_used()
+				self._pool[host] = entry
+				logging.debug(f"[SMBConnectionPool] {self._pool_type} created new SMB connection for host: {host}")
+
+		for item in discarded:
+			try:
+				if hasattr(item, 'close'):
+					item.close()
+			except Exception:
+				pass
+
+		if selected is new_connection:
 			self._record_connection_attempt(host, success=True)
+		return selected
 
-			logging.debug(f"[SMBConnectionPool] {self._pool_type} created new SMB connection for host: {host}")
-			return new_connection
-	
-	def add_connection(self, connection, host):
-		"""Add an SMB connection to the pool with proper validation and management"""
-		host = host.lower()
-		
-		with self._pool_lock:
-			if host in self._pool:
-				old_entry = self._pool[host]
-				old_entry.close()
-				logging.debug(f"[SMBConnectionPool] {self._pool_type} replaced existing SMB connection for host: {host}")
-			
-			if len(self._pool) >= self.max_connections and host not in self._pool:
-				oldest_host, oldest_entry = self._pool.popitem(last=False)
-				oldest_entry.close()
-				logging.debug(f"[SMBConnectionPool] {self._pool_type} evicted oldest SMB connection for host: {oldest_host}")
-			
-			self._pool[host] = SMBConnectionEntry(connection, host)
-			logging.debug(f"[SMBConnectionPool] {self._pool_type} added SMB connection for host: {host}")
-
-	def remove_connection(self, host):
+	def remove_connection(self, host, expected=None):
 		"""Remove an SMB connection from the pool with proper cleanup"""
 		host = host.lower()
 		with self._pool_lock:
-			if host in self._pool:
-				entry = self._pool.pop(host)
-				entry.close()
-				logging.debug(f"[SMBConnectionPool] {self._pool_type} removed SMB connection for host: {host}")
-			else:
-				logging.debug(f"[SMBConnectionPool] {self._pool_type} no SMB connection found for host: {host}")
-	
-	def get_all_hosts(self):
-		"""Get list of all hosts with active SMB connections"""
-		with self._pool_lock:
-			return list(self._pool.keys())
+			if expected is not None and self._pool.get(host) is not expected:
+				return
+			entry = self._pool.pop(host, None)
+		if entry:
+			entry.close()
+			logging.debug(f"[SMBConnectionPool] {self._pool_type} removed SMB connection for host: {host}")
+		else:
+			logging.debug(f"[SMBConnectionPool] {self._pool_type} no SMB connection found for host: {host}")
 	
 	def get_pool_stats(self):
 		"""Get detailed statistics about the SMB connection pool"""
@@ -1010,6 +990,7 @@ class CONNECTION:
 		self.sign_and_seal_active = False
 		self.channel_binding_active = False
 
+	@session_locked
 	def switch_identity(self, domain, username, password='', lmhash='', nthash=''):
 		if not isinstance(self.ldap_session, ldap3.Connection):
 			raise ConnectionSetupError("Login-As is only supported on LDAP sessions")
@@ -1026,6 +1007,14 @@ class CONNECTION:
 		self.use_kerberos, self.do_certificate, self.auth_method = False, False, ldap3.NTLM
 		self.auth_aes_key, self.TGT, self.TGS = None, None, None
 		self._cached_whoami = None
+		for pool_attr in ('_connection_pool', '_smb_pool'):
+			pool = getattr(self, pool_attr, None)
+			if pool is not None:
+				with pool._pool_lock:
+					entries = list(pool._pool.values())
+					pool._pool.clear()
+				for entry in entries:
+					entry.close()
 
 	def add_domain_connection(self, domain):
 		self._connection_pool.add_connection(self, domain, owns_connection=False)
@@ -1050,36 +1039,56 @@ class CONNECTION:
 		
 		def connection_factory():
 			new_conn = CONNECTION(self.args, _is_child=True)
-			new_conn.auth_domain = self._bind_domain()
-			new_conn.username = self.username
-			new_conn.password = self.password
-			new_conn.lmhash = self.lmhash
-			new_conn.nthash = self.nthash
-			new_conn.auth_aes_key = self.auth_aes_key
-			if hasattr(self, 'TGT') and self.TGT is not None:
-				new_conn.TGT = self.TGT
-			if hasattr(self, 'TGS') and self.TGS is not None:
-				new_conn.TGS = self.TGS
-			new_conn.use_kerberos = self.use_kerberos
-			new_conn.obfuscation = self.obfuscation
-			
-			new_conn.update_temp_ldap_address(domain)
-			
-			for attempt in range(3):
+			try:
+				new_conn.auth_domain = self._bind_domain()
+				new_conn.username = self.username
+				new_conn.password = self.password
+				new_conn.lmhash = self.lmhash
+				new_conn.nthash = self.nthash
+				new_conn.auth_aes_key = self.auth_aes_key
+				if getattr(self, 'TGT', None) is not None:
+					new_conn.TGT = self.TGT
+				new_conn.TGS = None
+				new_conn.use_kerberos = self.use_kerberos
+				new_conn.use_simple_auth = self.use_simple_auth
+				new_conn.auth_method = self.auth_method
+				new_conn.use_ldap = self.use_ldap
+				new_conn.use_ldaps = self.use_ldaps
+				new_conn.use_gc = self.use_gc
+				new_conn.use_gc_ldaps = self.use_gc_ldaps
+				new_conn.use_adws = self.use_adws
+				new_conn.obfuscation = self.obfuscation
+
+				updated_addr = new_conn.update_temp_ldap_address(domain)
+				if not updated_addr:
+					raise ConnectionSetupError(f"Failed to resolve LDAP address for domain {domain}")
+				if new_conn.use_kerberos:
+					new_conn.dc_ip = None
+					new_conn.kdcHost = None
+				elif is_ipaddress(updated_addr):
+					new_conn.dc_ip = updated_addr
+
+				for attempt in range(3):
+					try:
+						new_conn.ldap_server, new_conn.ldap_session = new_conn.init_ldap_session()
+						if new_conn.is_connection_alive():
+							break
+					except Exception as e:
+						if attempt == 2:
+							raise
+						logging.debug(f"Connection attempt {attempt+1} to {domain} failed: {str(e)}")
+						time.sleep(1)
+
+				if not new_conn.is_connection_alive():
+					raise ConnectionError(f"Failed to establish working connection to domain {domain}")
+
+				return new_conn
+			except Exception:
 				try:
-					new_conn.ldap_server, new_conn.ldap_session = new_conn.init_ldap_session()
-					if new_conn.is_connection_alive():
-						break
-				except Exception as e:
-					if attempt == 2:
-						raise
-					logging.debug(f"Connection attempt {attempt+1} to {domain} failed: {str(e)}")
-					time.sleep(1)
-			
-			if not new_conn.is_connection_alive():
-				raise ConnectionError(f"Failed to establish working connection to domain {domain}")
-			
-			return new_conn
+					new_conn.close()
+				except Exception:
+					pass
+				raise
 		
 		# Use the connection pool instead of manual management
 		try:
@@ -1089,36 +1098,25 @@ class CONNECTION:
 		except Exception as e:
 			logging.warning(f"Failed to get connection for domain {domain}: {str(e)}")
 			raise
-	
-	def maintain_connections(self):
-		if hasattr(self._connection_pool, 'health_check'):
-			dead_count = self._connection_pool.health_check()
-			if dead_count > 0:
-				logging.debug(f"Manual health check removed {dead_count} dead connections")
-		else:
-			logging.debug("Connection maintenance is handled automatically by the pool")
-
-	def cleanup_domain_connections(self):
-		self._connection_pool.shutdown()
-
-	def get_all_connected_domains(self):
-		domains = [self.get_domain()]
-		domains.extend(self._connection_pool.get_all_domains())
-		return domains
-
-	def remove_domain_connection(self, domain):
-		self._connection_pool.remove_connection(domain)
 
 	def get_alt_server_info(self, read_server_info=False):
 		_server = ldap3.Server(self.args.ldap_address, get_info=ldap3.ALL, connect_timeout=getattr(self.args, "ldap_timeout", 30))
 		_connection = self._new_ldap3_connection(_server, receive_timeout=getattr(self.args, "ldap_timeout", 30))
-		_connection.open(read_server_info=read_server_info)
-		_connection.search(search_base='',
-									search_filter='(objectClass=*)',
-									search_scope=ldap3.BASE,
-									attributes=['dnsHostName','defaultNamingContext', 'namingContexts', 'supportedCapabilities'],
-									dereference_aliases=ldap3.DEREF_NEVER)
-		return _connection.response[0]['attributes']
+		try:
+			_connection.open(read_server_info=read_server_info)
+			_connection.search(search_base='',
+										search_filter='(objectClass=*)',
+										search_scope=ldap3.BASE,
+										attributes=['dnsHostName','defaultNamingContext', 'namingContexts', 'supportedCapabilities'],
+										dereference_aliases=ldap3.DEREF_NEVER)
+			if not _connection.response:
+				return {}
+			return _connection.response[0].get('attributes', {})
+		finally:
+			try:
+				_connection.unbind()
+			except Exception:
+				pass
 
 	def get_pool_stats(self):
 		stats = {
@@ -1237,43 +1235,48 @@ class CONNECTION:
 		return auth_domain
 
 	def get_domain(self):
-		info = self.get_server_info()
-		if not info:
-			if self.domain:
-				return self.domain.lower()
-			return None
-		
-		raw_info = info.get('raw', {})
-		
-		ldap_service_name = raw_info.get('ldapServiceName')
-		if ldap_service_name and len(ldap_service_name) > 0:
-			service_parts = ldap_service_name[0].split('@')
+		info = self.get_server_info(raw=True)
+		if info is None:
+			return self.domain.lower() if self.domain else None
+
+		attrs = getattr(info, 'other', None) or getattr(info, 'raw', None)
+		if not isinstance(attrs, dict):
+			serialized = self.get_server_info()
+			attrs = serialized.get('raw', {}) if isinstance(serialized, dict) else {}
+
+		def _first_str(key):
+			values = attrs.get(key)
+			if not values:
+				return None
+			val = values[0] if isinstance(values, (list, tuple)) else values
+			if isinstance(val, bytes):
+				return val.decode('utf-8', errors='replace')
+			return str(val)
+
+		ldap_service_name = _first_str('ldapServiceName')
+		if ldap_service_name:
+			service_parts = ldap_service_name.split('@')
 			if len(service_parts) > 1:
 				domain = service_parts[1].lower()
-				domain_parts = domain.split('.')
-				if len(domain_parts) >= 2:
+				if '.' in domain:
 					return domain
-		
-		default_naming_context = raw_info.get('defaultNamingContext')
-		if default_naming_context and len(default_naming_context) > 0:
-			dn = default_naming_context[0]
+
+		default_naming_context = _first_str('defaultNamingContext')
+		if default_naming_context:
 			domain_parts = []
-			for part in dn.split(','):
+			for part in default_naming_context.split(','):
 				if part.strip().upper().startswith('DC='):
 					domain_parts.append(part.strip()[3:])
 			if domain_parts:
 				return '.'.join(domain_parts).lower()
-		
-		dns_hostname = raw_info.get('dnsHostName')
-		if dns_hostname and len(dns_hostname) > 0:
-			hostname_parts = dns_hostname[0].split('.')
+
+		dns_hostname = _first_str('dnsHostName')
+		if dns_hostname:
+			hostname_parts = dns_hostname.split('.')
 			if len(hostname_parts) > 1:
 				return '.'.join(hostname_parts[1:]).lower()
-		
-		if self.domain:
-			return self.domain.lower()
-		
-		return None
+
+		return self.domain.lower() if self.domain else None
 
 	def set_targetDomain(self, domain):
 		"""
@@ -1411,11 +1414,14 @@ class CONNECTION:
 		"""Safely extract username from LDAP who_am_i response."""
 		try:
 			whoami = self.ldap_session.extend.standard.who_am_i()
-			if whoami and "\\" in whoami:
-				return whoami.split("\\")[1]
-			elif whoami and ":" in whoami:
-				return whoami.split(":")[-1]
-			return whoami or self.username
+			if whoami:
+				self._cached_whoami = whoami.split(":")[-1]
+				if "\\" in whoami:
+					return whoami.split("\\", 1)[1]
+				if ":" in whoami:
+					return whoami.split(":")[-1]
+				return whoami
+			return self.username
 		except Exception:
 			return self.username
 
@@ -1559,6 +1565,9 @@ class CONNECTION:
 			except Exception:
 				pass
 
+		if getattr(self, 'wmi_conn', None) or getattr(self, 'dcom', None):
+			self.disconnect_wmi_session()
+
 	@session_locked
 	def init_ldap_session(self, ldap_address=None, use_ldap=False, use_gc_ldap=False, _retry_depth=0):
 		if getattr(self, "_closing", False):
@@ -1571,19 +1580,22 @@ class CONNECTION:
 		if self.targetDomain and self.targetDomain != self.domain and self.kdcHost:
 			self.kdcHost = None
 
-		if use_ldap or use_gc_ldap:
-			self.use_ldaps = False
-			self.use_gc_ldaps = False
+		if use_ldap:
+			self.set_proto("ldap")
+		elif use_gc_ldap:
+			self.set_proto("gc")
 
 		if self.use_kerberos:
 			try:
 				if ldap_address and is_ipaddress(ldap_address):
-					target = self.get_alt_server_info().get("dnsHostName")[0]
+					dns_hosts = self.get_alt_server_info().get("dnsHostName")
+					target = dns_hosts[0] if dns_hosts else None
 					if not target:
 						target = get_machine_name(ldap_address)
 					self.kdcHost = self.kdcHost or target
 				elif self.ldap_address is not None and is_ipaddress(self.ldap_address):
-					target = self.get_alt_server_info().get("dnsHostName")[0]
+					dns_hosts = self.get_alt_server_info().get("dnsHostName")
+					target = dns_hosts[0] if dns_hosts else None
 					if not target:
 						target = get_machine_name(self.ldap_address)
 					self.kdcHost = self.kdcHost or target
@@ -1648,6 +1660,11 @@ class CONNECTION:
 				os.unlink(key_file.name)
 				raise ConnectionSetupError(f"Not a valid certificate file: {str(e)}")
 
+			for old_path in getattr(self, '_temp_cert_files', []):
+				try:
+					os.unlink(old_path)
+				except OSError:
+					pass
 			self._temp_cert_files = [key_file.name, cert_file.name]
 			logging.debug(f"Key File: {key_file.name}")
 			logging.debug(f"Cert File: {cert_file.name}")
@@ -1684,9 +1701,11 @@ class CONNECTION:
 						raise
 
 				self.ldap_session = self.relay_instance.get_ldap_session()
+				self.ldap_server = self.relay_instance.get_ldap_server()
+				if self.ldap_session is None or self.ldap_server is None:
+					raise ConnectionSetupError("Relay aborted before establishing an LDAP session")
 				self._relayed_session = True
 				self._set_session_security_state()
-				self.ldap_server = self.relay_instance.get_ldap_server()
 				self.proto = self.relay_instance.get_scheme()
 
 				# setting back to default
@@ -1726,6 +1745,8 @@ class CONNECTION:
 					self.username = self._extract_username_from_whoami()
 					self.domain = dn2domain(self.ldap_server.info.other["defaultNamingContext"][0])
 					return self.ldap_server, self.ldap_session
+				except ConnectionSetupError:
+					raise
 				except Exception:
 					if self.use_ldaps:
 						logging.debug('Error bind to LDAPS, trying LDAP')
@@ -1783,12 +1804,20 @@ class CONNECTION:
 		self.ldap_session = self._new_ldap3_connection(self.ldap_server, receive_timeout=getattr(self.args, "ldap_timeout", 30))
 
 		if not self.ldap_session.bind():
+			try:
+				self.ldap_session.unbind()
+			except Exception:
+				pass
 			logging.info(f"Error binding to {self.proto}")
 			raise ConnectionSetupError(f"Error binding to {self.proto}")
 
 		base_dn = self.ldap_server.info.other['defaultNamingContext'][0]
 		self.domain = dn2domain(self.ldap_server.info.other['defaultNamingContext'][0])
-		if not self.ldap_session.search(base_dn,'(objectclass=*)'):
+		if not self.ldap_session.search(base_dn, '(objectclass=*)', search_scope=ldap3.BASE, attributes=['1.1'], size_limit=1):
+			try:
+				self.ldap_session.unbind()
+			except Exception:
+				pass
 			logging.warning(f"ANONYMOUS access not allowed for {self.domain}")
 			logging.debug(self.ldap_server.info)
 			raise ConnectionSetupError(f"ANONYMOUS access not allowed for {self.domain}")
@@ -1826,9 +1855,11 @@ class CONNECTION:
 		# Code is ~~based on~~ stolen from https://github.com/SecureAuthCorp/impacket/pull/1256
 		tgs = creds.toTGS(principal)
 		decoded_st = decoder.decode(tgs['KDC_REP'], asn1Spec=TGS_REP())[0]
-		decoded_st['ticket']['sname']['name-string'][0] = 'ldap'
-		decoded_st['ticket']['sname']['name-string'][1] = self.ldap_address.lower()
-		decoded_st['ticket']['realm'] = principal.rsplit('@', 1)[1]
+		spn_part, realm_part = principal.rsplit('@', 1)
+		spn_service, spn_host = spn_part.split('/', 1)
+		decoded_st['ticket']['sname']['name-string'][0] = spn_service
+		decoded_st['ticket']['sname']['name-string'][1] = spn_host
+		decoded_st['ticket']['realm'] = realm_part
 
 		new_creds = Credential(data=creds.getData())
 		new_creds.ticket = CountedOctetString()
@@ -1888,6 +1919,8 @@ class CONNECTION:
 				raise Exception("No KRB5CCNAME environment present.")
 
 			ccache = CCache.loadFile(ccache_name)
+			if ccache is None:
+				raise Exception("No credentials loaded from KRB5CCNAME")
 			if domain is None or domain == '':
 				domain = ccache.principal.realm['data'].decode('utf-8')
 				service_domain = service_domain or domain
@@ -1895,7 +1928,7 @@ class CONNECTION:
 				username = ccache.principal.components[0]['data'].decode('utf-8')
 
 			krbtgt_principal = f'krbtgt/{domain.upper()}@{domain.upper()}'
-			ldap_principal = f'ldap/{target.lower()}@{service_domain.upper()}'
+			ldap_principal = f'ldap/{target.lower()}@{(service_domain or domain).upper()}'
 			krbtgt_creds = ccache.getCredential(krbtgt_principal, anySPN=True)
 			ldap_creds = ccache.getCredential(ldap_principal, anySPN=True)
 			if krbtgt_creds is not None:
@@ -1912,6 +1945,14 @@ class CONNECTION:
 		except Exception as e:
 			ccache = None
 
+		if not domain:
+			raise ConnectionSetupError("Domain/realm is required for Kerberos authentication")
+		if not service_domain:
+			service_domain = domain
+
+		lmhash = lmhash or ''
+		nthash = nthash or ''
+
 		if ccache is None or self.TGS is None:
 			if not self.TGT:
 				if not username or not (password or nthash or lmhash or aesKey):
@@ -1920,14 +1961,16 @@ class CONNECTION:
 				logging.debug(f'Requesting TGT for {username}@{domain.upper()}')
 
 				if lmhash != '' or nthash != '':
-					if len(lmhash) % 2:
+					if isinstance(lmhash, str) and len(lmhash) % 2:
 						lmhash = '0' + lmhash
-					if len(nthash) % 2:
+					if isinstance(nthash, str) and len(nthash) % 2:
 						nthash = '0' + nthash
 					try:
-						lmhash = unhexlify(lmhash)
-						nthash = unhexlify(nthash)
-					except TypeError:
+						if isinstance(lmhash, str):
+							lmhash = unhexlify(lmhash)
+						if isinstance(nthash, str):
+							nthash = unhexlify(nthash)
+					except (TypeError, ValueError):
 						pass
 
 				userName = Principal(username, type=constants.PrincipalNameType.NT_PRINCIPAL.value)
@@ -1979,14 +2022,8 @@ class CONNECTION:
 				new_creds = self.patch_spn(creds, principal)
 				self.TGS = new_creds.toTGS(principal)
 				ccache.credentials.append(new_creds)
-				temp_ccache = tempfile.NamedTemporaryFile()
-				ccache.saveFile(temp_ccache.name)
-				cred_store = {'ccache': f'FILE:{temp_ccache.name}'}
 			else:
 				logging.debug('SPN is good, no patching needed')
-				temp_ccache = tempfile.NamedTemporaryFile()
-				ccache.saveFile(temp_ccache.name)
-				cred_store = {'ccache': f'FILE:{temp_ccache.name}'}
 		else:
 			logging.debug('TGS not found in KRB5CCNAME, looking for '
 					'TGS with alternative SPN')
@@ -1995,69 +2032,73 @@ class CONNECTION:
 				logging.debug('Alternative TGS found, patching SPN')
 				new_creds = self.patch_spn(creds, principal)
 				ccache.credentials.append(new_creds)
-				temp_ccache = tempfile.NamedTemporaryFile()
-				ccache.saveFile(temp_ccache.name)
-				cred_store = {'ccache': f'FILE:{temp_ccache.name}'}
-			else:
-				temp_ccache = tempfile.NamedTemporaryFile()
-				ccache.saveFile(temp_ccache.name)
-				cred_store = {'ccache': f'FILE:{temp_ccache.name}'}
-		logging.debug(f'LDAP binding parameters: server = {target} / user = {username} '
-			   '/ Kerberos auth')
 
-		ldap_connection_kwargs = {
-			"receive_timeout": getattr(self.args, "ldap_timeout", 30),
-			"server": ldap_server,
-			"user": f"{username}@{domain.upper()}",
-			"raise_exceptions": True,
-			"authentication": ldap3.SASL,
-			"sasl_mechanism": ldap3.KERBEROS,
-			"sasl_credentials": (target,),
-			"cred_store": cred_store
-		}
-		use_ssl = bool(ldap_server.ssl)
-		ldap_connection_kwargs.update(self._security_kwargs(use_ssl, ldap3.SASL, ldap3.KERBEROS, sign_and_seal=sign_and_seal, channel_binding=channel_binding))
-
-		logging.debug('Connecting to LDAP with parameters:')
-		for k, v in ldap_connection_kwargs.items():
-			logging.debug(f'  {k}: {v}')
+		with tempfile.NamedTemporaryFile(delete=False) as temp_ccache:
+			temp_ccache_path = temp_ccache.name
 		try:
-			ldap_connection = self._new_ldap3_connection(**ldap_connection_kwargs)
-		except ldap3.core.exceptions.LDAPInvalidValueError as e:
-			raise ConnectionSetupError(str(e))
+			ccache.saveFile(temp_ccache_path)
+			cred_store = {'ccache': f'FILE:{temp_ccache_path}'}
+			logging.debug(f'LDAP binding parameters: server = {target} / user = {username} '
+				   '/ Kerberos auth')
 
-		fallback_args = (ldap_connection, target, username, password, domain, lmhash, nthash, aesKey, kdcHost, use_ssl, channel_binding)
-		channel_binding_disabled = channel_binding is False or (channel_binding is None and not getattr(self, 'channel_binding', True))
-		if use_ssl and channel_binding_disabled:
-			# ldap3 always binds GSSAPI to the TLS channel, so use the SPNEGO bind to honour --no-channel-binding
-			logging.debug("Channel binding disabled, using the SPNEGO Kerberos bind")
-			channel_bound = self._kerberos_spnego_fallback(*fallback_args)
+			ldap_connection_kwargs = {
+				"receive_timeout": getattr(self.args, "ldap_timeout", 30),
+				"server": ldap_server,
+				"user": f"{username}@{domain.upper()}",
+				"raise_exceptions": True,
+				"authentication": ldap3.SASL,
+				"sasl_mechanism": ldap3.KERBEROS,
+				"sasl_credentials": (target,),
+				"cred_store": cred_store
+			}
+			use_ssl = bool(ldap_server.ssl)
+			ldap_connection_kwargs.update(self._security_kwargs(use_ssl, ldap3.SASL, ldap3.KERBEROS, sign_and_seal=sign_and_seal, channel_binding=channel_binding))
+
+			logging.debug('Connecting to LDAP with parameters:')
+			for k, v in ldap_connection_kwargs.items():
+				logging.debug(f'  {k}: {v}')
+			try:
+				ldap_connection = self._new_ldap3_connection(**ldap_connection_kwargs)
+			except ldap3.core.exceptions.LDAPInvalidValueError as e:
+				raise ConnectionSetupError(str(e))
+
+			fallback_args = (ldap_connection, target, username, password, domain, lmhash, nthash, aesKey, kdcHost, use_ssl, channel_binding)
+			channel_binding_disabled = channel_binding is False or (channel_binding is None and not getattr(self, 'channel_binding', True))
+			if use_ssl and channel_binding_disabled:
+				# ldap3 always binds GSSAPI to the TLS channel, so use the SPNEGO bind to honour --no-channel-binding
+				logging.debug("Channel binding disabled, using the SPNEGO Kerberos bind")
+				channel_bound = self._kerberos_spnego_fallback(*fallback_args)
+				self._set_session_security_state(ldap_connection, channel_binding=channel_bound)
+				return ldap_server, ldap_connection
+			try:
+				ldap_connection.bind()
+				channel_bound = use_ssl
+			except ldap3.core.exceptions.LDAPSocketOpenError as e:
+				if tls:
+					raise
+				raise ConnectionSetupError(f"LDAP socket open error: {str(e)}")
+			except ldap3.core.exceptions.LDAPStrongerAuthRequiredResult:
+				raise ConnectionSetupError(self._signing_required_error(ldap3.SASL))
+			except ldap3.core.exceptions.LDAPAuthMethodNotSupportedResult:
+				logging.warning("Server returns LDAPAuthMethodNotSupportedResult.")
+				if is_proxychains():
+					logging.warning("This might caused by gssapi is not supported via proxychains. Try to use https://github.com/hmgle/graftcp instead.")
+				
+				logging.warning("Falling back to the SPNEGO Kerberos bind")
+				channel_bound = self._kerberos_spnego_fallback(*fallback_args)
+			except Exception as e:
+				if self.stack_trace:
+					raise e
+				logging.warning(f"Unknown error: {e}. Falling back to the SPNEGO Kerberos bind")
+				channel_bound = self._kerberos_spnego_fallback(*fallback_args)
+
 			self._set_session_security_state(ldap_connection, channel_binding=channel_bound)
 			return ldap_server, ldap_connection
-		try:
-			ldap_connection.bind()
-			channel_bound = use_ssl
-		except ldap3.core.exceptions.LDAPSocketOpenError as e:
-			if tls:
-				raise
-			raise ConnectionSetupError(f"LDAP socket open error: {str(e)}")
-		except ldap3.core.exceptions.LDAPStrongerAuthRequiredResult:
-			raise ConnectionSetupError(self._signing_required_error(ldap3.SASL))
-		except ldap3.core.exceptions.LDAPAuthMethodNotSupportedResult:
-			logging.warning("Server returns LDAPAuthMethodNotSupportedResult.")
-			if is_proxychains():
-				logging.warning("This might caused by gssapi is not supported via proxychains. Try to use https://github.com/hmgle/graftcp instead.")
-			
-			logging.warning("Falling back to the SPNEGO Kerberos bind")
-			channel_bound = self._kerberos_spnego_fallback(*fallback_args)
-		except Exception as e:
-			if self.stack_trace:
-				raise e
-			logging.warning(f"Unknown error: {e}. Falling back to the SPNEGO Kerberos bind")
-			channel_bound = self._kerberos_spnego_fallback(*fallback_args)
-
-		self._set_session_security_state(ldap_connection, channel_binding=channel_bound)
-		return ldap_server, ldap_connection
+		finally:
+			try:
+				os.unlink(temp_ccache_path)
+			except OSError:
+				pass
 
 	def _kerberos_spnego_fallback(self, connection, target, username, password, domain, lmhash, nthash, aesKey, kdcHost, use_ssl, channel_binding=None):
 		send_channel_binding = self._wants_channel_binding(use_ssl, channel_binding)
@@ -2381,7 +2422,12 @@ class CONNECTION:
 				bind = ldap_session.bind()
 		except ldap3.core.exceptions.LDAPInvalidCredentialsResult as e:
 			logging.debug("Server returns invalidCredentials")
-			if CHANNEL_BINDING_ERROR in str(ldap_session.result):
+			result_str = str(getattr(ldap_session, 'result', ''))
+			try:
+				ldap_session.unbind()
+			except Exception:
+				pass
+			if CHANNEL_BINDING_ERROR in result_str:
 				if "channel_binding" in security:
 					logging.warning("Server rejected the channel binding token. Retrying without channel binding")
 					retry_kwargs["channel_binding"] = False
@@ -2403,15 +2449,21 @@ class CONNECTION:
 			raise ConnectionSetupError(f"Failed to bind: {str(e)}")
 
 		if not bind:
-			error_code = ldap_session.result['message'].split(",")[2].replace("data","").strip()
-			error_status = LDAP.resolve_err_status(error_code)
+			res = ldap_session.result or {}
+			msg = res.get('message', '') or ''
+			msg_parts = msg.split(',')
+			error_code = msg_parts[2].replace("data", "").strip() if len(msg_parts) > 2 else ''
+			error_status = LDAP.resolve_err_status(error_code) if error_code else None
 			if error_code and error_status:
-				# logging.error(f"Bind not successful - {ldap_session.result['description']} [{error_status}]")
-				logging.debug(f"{ldap_session.result['message']}")
+				logging.debug(f"{msg}")
 			else:
-				logging.error(f"Unexpected Error: {str(ldap_session.result['message'])}")
+				logging.error(f"Unexpected Error: {msg}")
+			try:
+				ldap_session.unbind()
+			except Exception:
+				pass
 
-			raise ConnectionSetupError(f"Bind not successful: {ldap_session.result.get('description', 'unknown error')} [{error_status}]")
+			raise ConnectionSetupError(f"Bind not successful: {res.get('description', 'unknown error')} [{error_status}]")
 		else:
 			logging.debug("Bind SUCCESS!")
 
@@ -2496,7 +2548,7 @@ class CONNECTION:
 				conn = SMBConnection(host, host, sess_port=port, timeout=timeout)
 
 				if useKerberos:
-					self._handle_kerberos_smb_auth(conn, username, password, domain, lmhash, nthash, aesKey, useCache)
+					self._handle_kerberos_smb_auth(conn, host, username, password, domain, lmhash, nthash, aesKey, useCache)
 				else:
 					conn.login(username, password, domain, lmhash, nthash)
 
@@ -2522,67 +2574,56 @@ class CONNECTION:
 		
 		raise ConnectionError(f"Failed to establish SMB connection to {host} on any port")
 
-	def _handle_kerberos_smb_auth(self, conn, username, password, domain, lmhash, nthash, aesKey, useCache):
+	def _handle_kerberos_smb_auth(self, conn, host, username, password, domain, lmhash, nthash, aesKey, useCache):
 		"""
 		Handle Kerberos authentication for SMB connections
-		
-		Args:
-			conn: SMBConnection object
-			username: Username for authentication
-			password: Password for authentication
-			domain: Domain for authentication
-			lmhash: LM hash for authentication
-			nthash: NT hash for authentication
-			aesKey: AES key for authentication
-			useCache: Whether to use Kerberos cache
 		"""
-		if self.TGT and self.TGS:
+		smb_tgt = self.TGT
+		smb_tgs = None
+
+		if smb_tgt:
 			useCache = False
 
 		if useCache:
-			import os
 			from impacket.krb5.ccache import CCache
-			from impacket.krb5.kerberosv5 import KerberosError
-			from impacket.krb5 import constants
 
 			try:
 				ccache = CCache.loadFile(os.getenv('KRB5CCNAME'))
 			except Exception as e:
 				logging.debug(f'Could not load KRB5CCNAME: {str(e)}')
-			else:
-				if domain == '':
+				ccache = None
+
+			if ccache is not None:
+				if not domain:
 					domain = ccache.principal.realm['data'].decode('utf-8')
 					logging.debug(f'Domain retrieved from CCache: {domain}')
 
 				logging.debug(f'Using Kerberos Cache: {os.getenv("KRB5CCNAME")}')
-				principal = f'cifs/{self.targetIp.upper()}@{domain.upper()}'
+				target_name = conn.getRemoteName() or host
+				principal = f'cifs/{target_name.upper()}@{domain.upper()}'
 
 				creds = ccache.getCredential(principal)
 				if creds is None:
 					principal = f'krbtgt/{domain.upper()}@{domain.upper()}'
 					creds = ccache.getCredential(principal)
 					if creds is not None:
-						self.TGT = creds.toTGT()
+						smb_tgt = creds.toTGT()
+						self.TGT = smb_tgt
 						logging.debug('Using TGT from cache')
 					else:
 						logging.debug('No valid credentials found in cache')
 				else:
-					self.TGS = creds.toTGS(principal)
-					logging.debug('Using TGS from cache')
+					smb_tgs = creds.toTGS(principal)
+					logging.debug('Using CIFS TGS from cache')
 
-				if username == '' and creds is not None:
+				if not username and creds is not None:
 					username = creds['client'].prettyPrint().split(b'@')[0].decode('utf-8')
 					logging.debug(f'Username retrieved from CCache: {username}')
-				elif username == '' and len(ccache.principal.components) > 0:
+				elif not username and len(ccache.principal.components) > 0:
 					username = ccache.principal.components[0]['data'].decode('utf-8')
 					logging.debug(f'Username retrieved from CCache: {username}')
-		
-		conn.kerberosLogin(username, password, domain, lmhash, nthash, aesKey, self.dc_ip, self.TGT, self.TGS)
 
-	def init_samr_session(self):
-		if not self.samr:
-			self.samr = self.connectSamr()
-		return self.samr
+		conn.kerberosLogin(username, password, domain, lmhash, nthash, aesKey, self.dc_ip, smb_tgt, smb_tgs)
 
 	@staticmethod
 	def get_dynamic_endpoint(interface, target, port=135, timeout=10):
@@ -2596,35 +2637,15 @@ class CONNECTION:
 		dce = rpctransport.get_dce_rpc()
 		dce.connect()
 		logging.debug(f"[Connections:get_dynamic_endpoint] Connected to {string_binding}")
-		return epm.hept_map(target, interface, protocol="ncacn_ip_tcp", dce=dce)
-
-	def connectSamr(self):
-		rpctransport = transport.SMBTransport(self.dc_ip, filename=r'\samr')
-
-		if hasattr(rpctransport, 'set_credentials'):
-			rpctransport.set_credentials(self.username, self.password, self.domain, lmhash=self.lmhash, nthash=self.nthash, aesKey=self.auth_aes_key, TGT=self.TGT, TGS=self.TGS)
-
-		rpctransport.set_kerberos(self.use_kerberos, kdcHost=self.kdcHost)
-		if self.use_kerberos and is_ipaddress(self.dc_ip) and self.kdcHost and is_valid_fqdn(self.kdcHost):
-			rpctransport.setRemoteName(self.kdcHost)
-
-		dce = None
 		try:
-			dce = rpctransport.get_dce_rpc()
-			if self.use_kerberos:
-				dce.set_auth_type(RPC_C_AUTHN_GSS_NEGOTIATE)
-			dce.set_auth_level(RPC_C_AUTHN_LEVEL_PKT_PRIVACY)
-			dce.connect()
-			dce.bind(samr.MSRPC_UUID_SAMR)
-			return dce
-		except Exception:
-			if dce:
-				try: dce.disconnect()
-				except Exception: pass
-			return None
+			return epm.hept_map(target, interface, protocol="ncacn_ip_tcp", dce=dce)
+		finally:
+			try:
+				dce.disconnect()
+			except Exception:
+				pass
 
 	# stole from PetitPotam.py
-	# TODO: FIX kerberos auth
 	def connectRPCTransport(self,
 		host=None,
 		username=None,
@@ -2646,6 +2667,8 @@ class CONNECTION:
 		if not host:
 			host = self.dc_ip
 
+		explicit_creds = any(v is not None for v in (username, password, lmhash, nthash))
+
 		if not domain:
 			domain = getattr(self, 'auth_domain', self.domain)
 
@@ -2653,19 +2676,25 @@ class CONNECTION:
 			username = self.username
 
 		if username:
-			if username and ('/' in username or '\\' in username):
-				domain, username = username.replace('/', '\\').split('\\')
+			if '/' in username or '\\' in username:
+				domain, username = username.replace('/', '\\').split('\\', 1)
 			elif '@' in username:
-				username, domain = username.split('@')
+				username, domain = username.split('@', 1)
 
-		if not password:
+		if explicit_creds:
+			password = password or ''
+			nthash = nthash or ''
+			lmhash = lmhash or ''
+			aes_key = ''
+			tgt = None
+			use_kerberos = False
+		else:
 			password = self.password
-
-		if not nthash:
 			nthash = self.nthash
-
-		if not lmhash:
 			lmhash = self.lmhash
+			aes_key = self.auth_aes_key
+			tgt = self.TGT
+			use_kerberos = self.use_kerberos
 
 		logging.debug(f"[RPCTransport] Using credentials: {username}, **********, {domain}, {lmhash}, {nthash}")
 
@@ -2678,24 +2707,25 @@ class CONNECTION:
 			rpctransport.set_dport(port)
 
 		if hasattr(rpctransport, 'set_credentials') and auth:
-			rpctransport.set_credentials(username, password, domain, lmhash, nthash, TGT=self.TGT)
+			rpctransport.set_credentials(username, password, domain, lmhash, nthash, aesKey=aes_key, TGT=tgt)
 
-		if hasattr(rpctransport, 'set_kerberos') and self.use_kerberos and auth:
-			rpctransport.set_kerberos(self.use_kerberos, kdcHost=self.kdcHost)
+		if hasattr(rpctransport, 'set_kerberos') and use_kerberos and auth:
+			rpctransport.set_kerberos(use_kerberos, kdcHost=self.kdcHost)
 
 		if host:
 			rpctransport.setRemoteHost(host)
-			if self.use_kerberos and is_ipaddress(host) and self.kdcHost and is_valid_fqdn(self.kdcHost):
+			if use_kerberos and is_ipaddress(host) and self.kdcHost and is_valid_fqdn(self.kdcHost):
 				rpctransport.setRemoteName(self.kdcHost)
 
 		dce = rpctransport.get_dce_rpc()
-		if self.use_kerberos:
+		if use_kerberos:
 			dce.set_auth_type(RPC_C_AUTHN_GSS_NEGOTIATE)
 
 		if authn_level is not None:
 			dce.set_auth_level(authn_level)
 		elif set_authn:
-			dce.set_auth_type(RPC_C_AUTHN_WINNT)
+			if not use_kerberos:
+				dce.set_auth_type(RPC_C_AUTHN_WINNT)
 			dce.set_auth_level(RPC_C_AUTHN_LEVEL_PKT_PRIVACY)
 
 		try:
@@ -2732,63 +2762,23 @@ class CONNECTION:
 			return eq
 		return None
 
-	# stolen from pywerview
-	def create_rpc_connection(self, host, pipe):
-		binding_strings = dict()
-		binding_strings['srvsvc'] = srvs.MSRPC_UUID_SRVS
-		binding_strings['wkssvc'] = wkst.MSRPC_UUID_WKST
-		binding_strings['samr'] = samr.MSRPC_UUID_SAMR
-		binding_strings['svcctl'] = scmr.MSRPC_UUID_SCMR
-		binding_strings['drsuapi'] = drsuapi.MSRPC_UUID_DRSUAPI
-
-		# TODO: try to fallback to TCP/139 if tcp/445 is closed
-		if pipe == r'\drsuapi':
-			string_binding = epm.hept_map(host, drsuapi.MSRPC_UUID_DRSUAPI,
-										  protocol='ncacn_ip_tcp')
-			rpctransport = transport.DCERPCTransportFactory(string_binding)
-			rpctransport.set_credentials(username=self.username, password=self.password,
-										 domain=self.domain, lmhash=self.lmhash,
-										 nthash=self.nthash, TGT=self.TGT, TGS=self.TGS)
-		else:
-			rpctransport = transport.SMBTransport(host, 445, pipe,
-												  username=self.username, password=self.password,
-												  domain=self.domain, lmhash=self.lmhash,
-												  nthash=self.nthash, doKerberos=self.use_kerberos, TGT=self.TGT, TGS=self.TGS)
-
-		if self.use_kerberos and is_ipaddress(host) and self.kdcHost and is_valid_fqdn(self.kdcHost):
-			rpctransport.setRemoteName(self.kdcHost)
-			rpctransport.set_kerberos(self.use_kerberos, kdcHost=self.kdcHost)
-
-		rpctransport.set_connect_timeout(10)
-		dce = rpctransport.get_dce_rpc()
-
-		if pipe == r'\drsuapi':
-			dce.set_auth_level(RPC_C_AUTHN_LEVEL_PKT_PRIVACY)
-
-		try:
-			dce.connect()
-			dce.bind(binding_strings[pipe[1:]])
-			self.rpc_conn = dce
-		except Exception as e:
-			try: dce.disconnect()
-			except Exception: pass
-			logging.critical('Error when creating RPC connection')
-			logging.critical(e)
-			self.rpc_conn = None
-
-		return self.rpc_conn
-
-	def init_wmi_session(self, target, username=None, password=None, domain=None, lmhash=None, nthash=None, aesKey=None, do_kerberos=False, namespace='//./root/cimv2'):
+	def init_wmi_session(self, target, username=None, password=None, domain=None, lmhash=None, nthash=None, aesKey=None, do_kerberos=None, namespace='//./root/cimv2'):
+		if self.wmi_conn or self.dcom:
+			self.disconnect_wmi_session()
+		use_kerberos = do_kerberos if do_kerberos is not None else getattr(self, 'use_kerberos', False)
+		explicit_creds = any(v is not None for v in (username, password, lmhash, nthash, aesKey))
 		self.dcom = DCOMConnection(
 				target,
 				username if username is not None else self.username,
-				password if password is not None else self.password,
+				password if password is not None else ('' if explicit_creds else self.password),
 				domain if domain is not None else self.domain,
-				lmhash if lmhash is not None else self.lmhash,
-				nthash if nthash is not None else self.nthash,
-				aesKey if aesKey is not None else getattr(self, 'auth_aes_key', None),
+				lmhash if lmhash is not None else ('' if explicit_creds else self.lmhash),
+				nthash if nthash is not None else ('' if explicit_creds else self.nthash),
+				aesKey if aesKey is not None else ('' if explicit_creds else getattr(self, 'auth_aes_key', None)),
+				TGT=None if explicit_creds else getattr(self, 'TGT', None),
 				oxidResolver=True,
-				doKerberos=do_kerberos if do_kerberos is not None else getattr(self, 'use_kerberos', False)
+				doKerberos=use_kerberos,
+				kdcHost=getattr(self, 'kdcHost', None) if use_kerberos else None
 			)
 		try:
 			iInterface = self.dcom.CoCreateInstanceEx(wmi.CLSID_WbemLevel1Login, wmi.IID_IWbemLevel1Login)
@@ -2829,12 +2819,6 @@ class CONNECTION:
 					self.dcom = None
 		except Exception as e:
 			logging.debug(f"[disconnect_wmi_session] Unexpected error: {e}")
-
-	def init_rpc_session(self, host, pipe=r'\srvsvc'):
-		if not self.rpc_conn:
-			return self.create_rpc_connection(host=host, pipe=pipe)
-		else:
-			return self.rpc_conn
 
 	@session_locked
 	def is_connection_alive(self):
@@ -2913,65 +2897,6 @@ class CONNECTION:
 		except Exception:
 			pass
 
-	def get_smb_connection_with_stealth(self, host, delay_range=(1, 3), max_retries=3):
-		"""
-		Get SMB connection with stealth timing for evasion
-		
-		Args:
-			host: Target host name or IP
-			delay_range: Tuple of (min, max) delay in seconds between retries
-			max_retries: Maximum number of retry attempts
-			
-		Returns:
-			SMBConnection object
-			
-		Raises:
-			ConnectionError: If connection cannot be established after retries
-		"""
-		for attempt in range(max_retries):
-			try:
-				if attempt > 0:
-					delay = random.uniform(*delay_range)
-					logging.debug(f"[SMB Stealth] Waiting {delay:.2f}s before retry {attempt+1}")
-					time.sleep(delay)
-				
-				return self.init_smb_session(host)
-			except Exception as e:
-				if attempt == max_retries - 1:
-					raise
-				logging.debug(f"[SMB Stealth] Attempt {attempt+1} failed: {str(e)}")
-
-	def rotate_smb_connection(self, host):
-		"""
-		Rotate SMB connection for operational security
-		
-		Args:
-			host: Target host name or IP
-			
-		Returns:
-			SMBConnection object (new connection)
-		"""
-		self._smb_pool.remove_connection(host)
-		return self.init_smb_session(host, force_new=True)
-
-	def check_smb_connection_health(self, host):
-		"""
-		Check if SMB connection to host is healthy
-
-		Args:
-			host: Target host name or IP
-
-		Returns:
-			bool: True if connection is healthy, False otherwise
-		"""
-		try:
-			with self._smb_pool._pool_lock:
-				if host.lower() in self._smb_pool._pool:
-					return self._smb_pool._pool[host.lower()].is_healthy
-			return False
-		except Exception:
-			return False
-
 	def get_smb_session_stats(self):
 		"""
 		Get SMB connection pool statistics
@@ -2980,21 +2905,6 @@ class CONNECTION:
 			dict: Statistics about SMB connections
 		"""
 		return self._smb_pool.get_pool_stats()
-
-	def cleanup_smb_connections(self):
-		"""
-		Cleanup all SMB connections
-		"""
-		self._smb_pool.shutdown()
-
-	def get_all_smb_hosts(self):
-		"""
-		Get list of all hosts with active SMB connections
-		
-		Returns:
-			list: List of host names/IPs with active connections
-		"""
-		return self._smb_pool.get_all_hosts()
 
 	def remove_smb_connection(self, host):
 		"""
@@ -3072,6 +2982,8 @@ class LDAPRelayServer(LDAPRelayClient):
 		self.cleanup()
 
 class LDAPSRelayServer(LDAPRelayServer):
+	PLUGIN_NAME = 'LDAPS'
+
 	def __init__(self, serverConfig, target, targetPort = 636, extendedSecurity=True):
 		LDAPRelayClient.__init__(self, serverConfig, target, targetPort, extendedSecurity)
 	
@@ -3154,7 +3066,7 @@ class HTTPRelayServer(HTTPRelayServer):
 						return
 					# Only skip to next if the login actually failed, not if it was just anonymous login or a system account
 					# which we don't want
-					if authenticateMessage['user_name'] != '':  # and authenticateMessage['user_name'][-1] != '$':
+					if authenticateMessage['user_name'] != b'':  # and authenticateMessage['user_name'][-1] != '$':
 						self.server.config.target.logTarget(self.target)
 						# No anonymous login, go to next host and avoid triggering a popup
 						self.target = self.server.config.target.getTarget(identity=self.authUser)
@@ -3325,10 +3237,14 @@ class Relay:
 				if hasattr(server, 'cleanup'):
 					server.cleanup()
 			self._servers = []
-			
-			# Call parent shutdown if it exists
-			if hasattr(super(), 'shutdown'):
-				super().shutdown()
+
+			# Close the underlying HTTP server socket if active
+			http_server = getattr(getattr(self, 'server', None), 'server', None)
+			if http_server is not None:
+				try:
+					http_server.server_close()
+				except Exception:
+					pass
 		except Exception as e:
 			logging.error(f"Error during relay shutdown: {str(e)}")
 	

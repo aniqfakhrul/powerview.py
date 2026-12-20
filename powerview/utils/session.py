@@ -81,3 +81,6 @@ def recover_interrupted_session(error):
     except KeyboardInterrupt:
         logging.warning('LDAP recovery interrupted; the next query will retry')
         return False
+    except Exception as recovery_error:
+        logging.error(f'LDAP session recovery failed: {recovery_error}')
+        return False

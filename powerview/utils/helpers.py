@@ -1,15 +1,13 @@
 import datetime
 import sys
 import base64
+import threading
 from collections import abc
-import traceback
 import ldap3
-import ssl
-import ldapdomaindump
 import ipaddress
 import uuid
 import dns.resolver
-from binascii import unhexlify
+import dns.reversename
 import os
 import json
 import logging
@@ -18,25 +16,15 @@ import struct
 from ldap3.core.exceptions import LDAPInvalidDnError
 from ldap3.utils.conv import escape_filter_chars, unescape_filter_chars
 from ldap3.utils.dn import parse_dn
-from typing import Tuple
 import re
 import configparser
 import validators
 import random
-import locale
-import string
 import socket
 import time
 
-from impacket.dcerpc.v5 import transport, wkst, srvs, samr, scmr, drsuapi, epm
 from impacket.smbconnection import SMBConnection
-from impacket.dcerpc.v5 import samr, dtypes
-from impacket.examples import logger
-from impacket.examples.utils import parse_credentials, parse_target
-from impacket.krb5 import constants
-from impacket.krb5.types import Principal
-from impacket.krb5.kerberosv5 import getKerberosTGT
-from impacket.ldap.ldaptypes import LDAP_SID
+from impacket.examples.utils import parse_target
 
 from powerview.utils.constants import WINDOWS_VERSION_MAP, LCID_TO_LOCALE, KNOWN_HOSTNAME
 from powerview.lib.dns import (
@@ -96,10 +84,10 @@ def get_random_name(service_account=False):
 			return f"{first}.{last}{num}"
 
 def dn2rootdn(value):
-	return ','.join(re.findall(r"(DC=[\w-]+)", value))
+	return ','.join(re.findall(r"(DC=[\w-]+)", value, re.IGNORECASE))
 
 def dn2domain(value):
-	return '.'.join(re.findall(r'DC=([\w-]+)',value)).lower()
+	return '.'.join(re.findall(r'DC=([\w-]+)', value, re.IGNORECASE)).lower()
 
 def escape_filter_chars_except_asterisk(filter_str):
 	escaped_chars = ''.join(c if c == '*' else escape_filter_chars(c) for c in filter_str)
@@ -246,11 +234,18 @@ def span_to_str(span: int) -> str:
 			return "1 day"
 		else:
 			return "%i days" % (span // 86400)
-	elif (span % 3600 == 0) and (span / 3600) >= 1:
+	elif (span % 3600 == 0) and (span // 3600) >= 1:
 		if (span // 3600) == 1:
 			return "1 hour"
 		else:
 			return "%i hours" % (span // 3600)
+	elif (span % 60 == 0) and (span // 60) >= 1:
+		if (span // 60) == 1:
+			return "1 minute"
+		else:
+			return "%i minutes" % (span // 60)
+	elif span > 0:
+		return "1 second" if span == 1 else "%i seconds" % span
 	else:
 		return ""
 
@@ -336,33 +331,29 @@ def strip_entry(entry):
 def resolve_windows_version(major, minor):
 	return WINDOWS_VERSION_MAP.get((major, minor), "Unknown")
 
-def from_json_to_entry(entry):
-	return json.loads(entry)
-
 def filter_entry(entry, properties):
 	new_dict = {}
-	ori_list = list(entry.keys())
+	lookup = {k.casefold(): k for k in entry.keys()}
 	for p in properties:
-		if p.lower() not in [x.lower() for x in ori_list]:
-			continue
-		for i in ori_list:
-			if p.casefold() == i.casefold():
-				new_dict[i] = entry[i]
+		actual = lookup.get(p.casefold())
+		if actual is not None:
+			new_dict[actual] = entry[actual]
 	return new_dict
 
-def modify_entry(entry, new_attributes=[], remove=[]):
+def modify_entry(entry, new_attributes=None, remove=None):
 	entries = {}
 	if isinstance(entry, ldap3.abstract.entry.Entry):
 		entry = json.loads(entry.entry_to_json())
 	j = entry['attributes']
+	remove_set = set(remove) if remove else set()
 
 	for i in j:
-		if i not in remove:
+		if i not in remove_set:
 			entries[str(i)] = j[i]
 
 	if new_attributes:
 		for attr in new_attributes:
-			entries[attr]= new_attributes[attr]
+			entries[attr] = new_attributes[attr]
 
 	return {"attributes": entries}
 
@@ -371,11 +362,6 @@ def is_valid_fqdn(hostname: str) -> bool:
 		return True
 	else:
 		return False
-
-def is_valid_dn(dn):
-	dn_pattern = re.compile(r'(?i)(^(\s*[A-Za-z]+=[^,]+)(\s*,\s*[A-Za-z]+=[^,]+)*\s*$)')
-
-	return bool(dn_pattern.match(dn))
 
 def is_valid_sid(sid_string):
 	"""
@@ -415,69 +401,58 @@ def is_valid_sid(sid_string):
 	return False
 
 def ini_to_dict(obj):
+	if not obj or not obj.strip():
+		return None
 	d = {}
 	try:
 		config_string = '[dummy_section]\n' + obj
-		t = configparser.ConfigParser(converters={'list': lambda x: [int(i) if i.isnumeric() else i.strip() for i in x.replace("|",",").split(',')]})
+		t = configparser.ConfigParser(interpolation=None)
 		t.optionxform = str
 		t.read_string(config_string)
-	except configparser.ParsingError as e:
+	except configparser.ParsingError:
 		return None
 	for k in t['dummy_section'].keys():
+		val = t.get('dummy_section', k)
 		d['attribute'] = k
-		if is_dn(t.get('dummy_section', k)):
-			d['value'] = t.get('dummy_section', k)
+		if is_dn(val):
+			d['value'] = val
 		else:
-			d['value'] = [i.strip() for i in t.get('dummy_section', k).split(",")]
-	return d
+			d['value'] = [i.strip() for i in val.split(",")]
+	return d or None
 
 def read_file(path, mode="r"):
 	path = os.path.expanduser(path)
 	if not os.path.isfile(path):
 		raise Exception(f"File {path} not found")
 
-	content = None
 	with open(path, mode) as f:
-		content = f.read()
-		f.close()
-
-	return content
-
-def parse_object(obj):
-	if '{' not in obj and '}' not in obj:
-		logging.error('Error format retrieve, (e.g. {dnsHostName=temppc.contoso.local})')
-		return None
-	attrs = dict()
-	try:
-		regex = r'\{(.*?)\}'
-		res = re.search(regex,obj)
-		dd = res.group(1).replace("'","").replace('"','').split("=")
-		attrs['attr'] = dd[0].strip()
-		attrs['val'] = dd[1].strip()
-		return attrs
-	except:
-		raise Exception('Error regex parsing')
+		return f.read()
 
 def parse_inicontent(filecontent=None, filepath=None):
 	infobject = []
-	infdict = {}
-	config = configparser.ConfigParser(allow_no_value=True)
+	config = configparser.ConfigParser(allow_no_value=True, interpolation=None)
+	config.optionxform = str
 	config.read_string(filecontent)
-	if "Group Membership" in list(config.keys()):
+	if "Group Membership" in config:
 		for left, right in config['Group Membership'].items():
-			if "memberof" in left:
-				infdict['sids'] = left.replace("*","").replace("__memberof","")
-				infdict['members'] = ""
-				infdict['memberof'] = right.replace("*","")
-			elif "members" in left:
-				infdict['sids'] = left.replace("*","").replace("__members","")
-				infdict['members'] = right.replace("*","")
-				infdict['memberof'] = ""
-			#infdict = {'sid':left.replace("*","").replace("__memberof",""), 'memberof': right.replace("*","").replace("__members","")}
-			infobject.append(infdict.copy())
+			right_str = right or ""
+			left_lower = left.lower()
+			if "__memberof" in left_lower:
+				idx = left_lower.index("__memberof")
+				infobject.append({
+					'sids': left[:idx].replace("*", ""),
+					'members': "",
+					'memberof': right_str.replace("*", ""),
+				})
+			elif "__members" in left_lower:
+				idx = left_lower.index("__members")
+				infobject.append({
+					'sids': left[:idx].replace("*", ""),
+					'members': right_str.replace("*", ""),
+					'memberof': "",
+				})
 		return True, infobject
 	return False, infobject
-	#return sections, comments, keys
 
 def getUnixTime(t):
 	t -= 116444736000000000
@@ -490,17 +465,12 @@ def get_time_string(large_integer):
 		time = 'Never'
 	else:
 		time = datetime.datetime.fromtimestamp(getUnixTime(time))
-		time = time.strftime("%m/%d/%Y %H:%M:%S %p")
+		time = time.strftime("%m/%d/%Y %I:%M:%S %p")
 	return time
-
-def list_to_str(_input):
-	if isinstance(_input, list):
-		_input = ''.join(_input)
-	return _input
 
 def is_ipaddress(address):
 	try:
-		ip = ipaddress.ip_address(address)
+		ipaddress.ip_address(address)
 		return True
 	except ValueError:
 		return False
@@ -518,9 +488,10 @@ def is_dn(dn):
 	# -Identity values are filter-escaped when parsed, which turns "\," into "\5c,".
 	return _is_ad_dn(dn) or ('\\' in dn and _is_ad_dn(unescape_filter_chars(dn).decode()))
 
+_SID_PATTERN = re.compile(r"^S-\d+(-\d+){1,}$")
+
 def is_sid(value: str) -> bool:
-    sid_pattern = re.compile(r"^S-\d+(-\d+){1,}$")
-    return bool(sid_pattern.match(value))
+	return isinstance(value, str) and bool(_SID_PATTERN.match(value))
 
 def is_proxychains():
 	"""
@@ -543,23 +514,9 @@ def is_proxychains():
 	
 	return False
 
-def sid_string_to_bytes(sid_string):
-	"""
-	Convert a string representation of a SID to a bytes object.
-	
-	Args:
-		sid_string (str): The string representation of the SID
-	
-	Returns:
-		bytes: The bytes object representing the SID
-	"""
-	sid_obj = LDAP_SID()
-	sid_obj.fromCanonical(sid_string)
-	return sid_obj.getData()
-
 def get_principal_dc_address(domain, nameserver=None, dns_tcp=True, use_system_ns=True, resolve_ip=True):
 	domain = str(domain)
-	if domain in list(STORED_ADDR.keys()):
+	if domain in STORED_ADDR:
 		return STORED_ADDR[domain]
 
 	dnsresolver = None
@@ -574,7 +531,6 @@ def get_principal_dc_address(domain, nameserver=None, dns_tcp=True, use_system_n
 		logging.debug(f"Proxy-compatible mode: Returning domain '{domain}' without DC resolution")
 		return domain
 
-	answer = None
 	basequery = f'_ldap._tcp.pdc._msdcs.{domain}'
 	dnsresolver.lifetime = float(3)
 
@@ -585,62 +541,39 @@ def get_principal_dc_address(domain, nameserver=None, dns_tcp=True, use_system_n
 			ad_domain = str(q.qname).lower().removeprefix("_ldap._tcp.pdc._msdcs.").removesuffix(".")
 			logging.debug('Found AD domain: %s' % ad_domain)
 
+		dc = None
 		for r in q:
 			dc = str(r.target).removesuffix('.')
-		# Resolve IP for principal DC with same DNS settings
-		if resolve_ip:
-			answer = host2ip(dc, nameserver, 3, dns_tcp, use_system_ns)
-		else:
-			answer = dc
-		return answer
-	except resolver.NXDOMAIN as e:
+		if dc:
+			if resolve_ip:
+				return host2ip(dc, nameserver, 3, dns_tcp, use_system_ns)
+			return dc
+	except (resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.LifetimeTimeout, dns.resolver.NoNameservers) as e:
 		logging.debug(str(e))
 		logging.debug("Principal DC not found, querying other record")
-		pass
-	except dns.resolver.NoAnswer as e:
-		logging.debug(str(e))
-		pass
-	except dns.resolver.LifetimeTimeout as e:
-		logging.debug("Domain resolution timed out")
-		pass
 
 	try:
 		logging.debug("Querying all DCs")
-		q = dnsresolver.resolve(basequery.replace('pdc','dc'), 'SRV', tcp=dns_tcp)
+		q = dnsresolver.resolve(basequery.replace('pdc', 'dc'), 'SRV', tcp=dns_tcp)
+		dc = None
 		for r in q:
 			dc = str(r.target).rstrip('.')
 			logging.debug('Found AD Domain: %s' % dc)
 
-		answer = host2ip(dc, nameserver, 3, dns_tcp, use_system_ns)
-		return answer
-	except resolver.NXDOMAIN:
-		pass
-	except dns.resolver.NoAnswer as e:
-		logging.debug(str(e))
-		pass
-	except Exception as e:
+		if dc:
+			if resolve_ip:
+				return host2ip(dc, nameserver, 3, dns_tcp, use_system_ns)
+			return dc
+	except (resolver.NXDOMAIN, dns.resolver.NoAnswer, Exception) as e:
 		logging.debug(f"Error resolving DC address: {str(e)}")
-		pass
-	
+
 	# If resolution fails, try direct domain resolution
-	logging.debug(f"DC resolution failed, attempting direct domain resolution")
+	logging.debug("DC resolution failed, attempting direct domain resolution")
+	if not resolve_ip:
+		return domain
 	answer = host2ip(domain, nameserver, 3, dns_tcp, use_system_ns)
 	if not answer:
 		raise resolver.NXDOMAIN(f"Failed to resolve DC address for domain {domain}")
-	return answer
-
-def resolve_domain(domain, nameserver):
-	answer = None
-	try:
-		resolver = dns.resolver.Resolver(configure=False)
-		resolver.nameservers = [nameserver]
-		answers = resolver.query(domain, 'A', tcp=True)
-		for i in answers:
-			answer = i.to_text()
-	except dns.resolver.NoNameservers:
-		logging.info(f'Records not found')
-	except dns.resolver.NoAnswer as e:
-		logging.error(str(e))
 	return answer
 
 def get_machine_name(domain, args=None):
@@ -691,18 +624,9 @@ def parse_identity(args):
 
 	return {'domain': domain, 'username': username, 'password': password, 'lmhash': lmhash, 'nthash': nthash, 'ldap_address': address}
 
-def get_user_info(samname, ldap_session, domain_dumper):
-	ldap_session.search(domain_dumper.root, '(sAMAccountName=%s)' % escape_filter_chars(samname),
-			attributes=['objectSid','ms-DS-MachineAccountQuota'])
-	try:
-		et = ldap_session.entries[0]
-		js = et.entry_to_json()
-		return json.loads(js)
-	except IndexError:
-		return False
-
 def get_system_nameserver():
-	return resolver.get_default_resolver().nameservers[0]
+	nameservers = resolver.get_default_resolver().nameservers
+	return nameservers[0] if nameservers else None
 
 def host2ip(hostname, nameserver=None, dns_timeout=10, dns_tcp=True, use_system_ns=True, type=str, no_prompt=False):
 	if is_ipaddress(hostname):
@@ -742,27 +666,28 @@ def host2ip(hostname, nameserver=None, dns_timeout=10, dns_tcp=True, use_system_
 			STORED_ADDR[hostname] = addr[0]
 			KNOWN_HOSTNAME[hostname] = addr[0]
 			ip = addr[0] 
-		elif len(addr) > 1 and type == str:
-			if no_prompt or not sys.stdin.isatty():
+		elif len(addr) > 1 and type is str:
+			if no_prompt or not sys.stdin.isatty() or threading.current_thread() is not threading.main_thread():
 				logging.debug(f"Multiple IPs found. Selecting first IP for {hostname}: {addr[0]}")
 				ip = addr[0]
 			else:
 				c_key = 0
 				logging.info('We have more than one ip. Please choose one that is reachable')
-				cnt = 0
-				for name in addr:
+				for cnt, name in enumerate(addr):
 					print(f"{cnt}: {name}")
-					cnt += 1
 				while True:
 					try:
 						c_key = int(input(">>> Your choice: "))
 						if c_key in range(len(addr)):
 							break
+					except (EOFError, KeyboardInterrupt):
+						c_key = 0
+						break
 					except Exception:
 						pass
 				ip = addr[c_key]
 			KNOWN_HOSTNAME[hostname] = ip
-		elif len(addr) > 1 and type == list:
+		elif len(addr) > 1 and type is list:
 			logging.debug(f"Multiple IPs found for {hostname}: {', '.join(addr)}")
 			KNOWN_HOSTNAME[hostname] = addr[0]
 			return addr
@@ -773,14 +698,8 @@ def host2ip(hostname, nameserver=None, dns_timeout=10, dns_tcp=True, use_system_
 		logging.debug(f"Resolved {hostname} to {ip}")
 		return ip
 
-	except resolver.NXDOMAIN as e:
-		logging.debug("Resolved Failed: %s" % e)
-		return None
-	except dns.exception.Timeout as e:
-		logging.debug(str(e))
-		return None
-	except dns.resolver.NoNameservers as e:
-		logging.debug(str(e))
+	except (resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.exception.Timeout, dns.resolver.NoNameservers) as e:
+		logging.debug("Resolution failed for %s: %s", hostname, e)
 		return None
 
 def ip2host(ip, nameserver=None, timeout=5):
@@ -797,113 +716,17 @@ def ip2host(ip, nameserver=None, timeout=5):
 	"""
 	try:
 		rev_name = dns.reversename.from_address(ip)
-		res = dns.resolver.Resolver()
 		if nameserver:
+			res = dns.resolver.Resolver(configure=False)
 			res.nameservers = [nameserver]
-			res.configure = False
+		else:
+			res = dns.resolver.Resolver()
 		res.lifetime = timeout
 		answer = res.resolve(rev_name, "PTR")
 		return str(answer[0]).rstrip('.')
 	except Exception as e:
 		logging.debug(f"Reverse DNS lookup failed for {ip}: {e}")
 		return None
-
-def get_dc_host(ldap_session, domain_dumper, options):
-	dc_host = {}
-	ldap_session.search(domain_dumper.root, '(&(objectCategory=Computer)(userAccountControl:1.2.840.113556.1.4.803:=8192))',
-			attributes=['name','dNSHostName'])
-	if len(ldap_session.entries) > 0:
-		for host in ldap_session.entries:
-			dc_host[str(host['name'])] = {}
-			dc_host[str(host['name'])]['dNSHostName'] = str(host['dNSHostName'])
-			host_ip = host2ip(str(host['dNSHostName']), options.nameserver, 3, True, use_system_ns=options.use_system_nameserver)
-			if host_ip:
-				dc_host[str(host['name'])]['HostIP'] = host_ip
-			else:
-				dc_host[str(host['name'])]['HostIP'] = ''
-	return dc_host
-
-def get_domain_admins(ldap_session, domain_dumper):
-	admins = []
-	ldap_session.search(domain_dumper.root, '(sAMAccountName=%s)' % escape_filter_chars("Domain Admins"),
-			attributes=['objectSid'])
-	a = ldap_session.entries[0]
-	js = a.entry_to_json()
-	dn = json.loads(js)['dn']
-	search_filter = f"(&(objectClass=person)(sAMAccountName=*)(memberOf:1.2.840.113556.1.4.1941:={dn}))"
-
-	ldap_session.search(domain_dumper.root, search_filter, attributes=["sAMAccountName"])
-	for u in ldap_session.entries:
-		admins.append(str(u['sAMAccountName']))
-
-	return admins
-
-# Del computer if we have rights.
-def del_added_computer(ldap_session, domain_dumper, domainComputer):
-	logging.info("Attempting to del a computer with the name: %s" % domainComputer)
-	success = ldap_session.search(domain_dumper.root, '(sAMAccountName=%s)' % escape_filter_chars(domainComputer), attributes=['objectSid'])
-	if success is False or len(ldap_session.entries) != 1:
-		logging.error("Host {} not found..".format(domainComputer))
-		return
-	target = ldap_session.entries[0]
-	target_dn = target.entry_dn
-	ldap_session.delete(target_dn)
-	if ldap_session.result['result'] == 0:
-		logging.info('Delete computer {} successfully!'.format(domainComputer))
-	else:
-		logging.critical('Delete computer {} Failed! Maybe the current user does not have permission.'.format(domainComputer))
-
-def cryptPassword(session_key, password):
-	try:
-		from Cryptodome.Cipher import ARC4
-	except Exception:
-		logging.error("Password encryption requires pycryptodomex")
-		raise
-
-	sam_user_pass = samr.SAMPR_USER_PASSWORD()
-	encoded_pass = password.encode('utf-16le')
-	plen = len(encoded_pass)
-	sam_user_pass['Buffer'] = b'A' * (512 - plen) + encoded_pass
-	sam_user_pass['Length'] = plen
-	pwdBuff = sam_user_pass.getData()
-
-	rc4 = ARC4.new(session_key)
-	encBuf = rc4.encrypt(pwdBuff)
-
-	sam_user_pass_enc = samr.SAMPR_ENCRYPTED_USER_PASSWORD()
-	sam_user_pass_enc['Buffer'] = encBuf
-	return sam_user_pass_enc
-
-class GETTGT:
-	def __init__(self, target, password, domain, options):
-		self.__password = password
-		self.__user= target
-		self.__domain = domain
-		self.__lmhash = ''
-		self.__nthash = ''
-		self.__auth_aes_key = None
-		self.__options = options
-		self.__kdcHost = options.dc_ip
-		if options.hashes is not None:
-			self.__lmhash, self.__nthash = options.hashes.split(':')
-		if options.old_hash:
-			self.__password = None
-			self.__lmhash, self.__nthash = options.old_pass.split(':')
-
-	def saveTicket(self, ticket, sessionKey):
-		logging.info('Saving ticket in %s' % (self.__user + '.ccache'))
-		from impacket.krb5.ccache import CCache
-		ccache = CCache()
-
-		ccache.fromTGT(ticket, sessionKey, sessionKey)
-		ccache.saveFile(self.__user + '.ccache')
-
-	def run(self):
-		userName = Principal(self.__user, type=constants.PrincipalNameType.NT_PRINCIPAL.value)
-		tgt, cipher, oldSessionKey, sessionKey = getKerberosTGT(userName, self.__password, self.__domain,
-																unhexlify(self.__lmhash), unhexlify(self.__nthash), self.__auth_aes_key,
-																self.__kdcHost)
-		self.saveTicket(tgt,oldSessionKey)
 
 class IStr(str):
 	def __hash__(self):
@@ -983,60 +806,31 @@ class IDict(dict):
 	def copy(self):
 		return IDict(self.items())
 	
-	def get(self, key, *args, **kwargs):
+	def get(self, key, default=None):
 		key = IDict._key(key)
-		if key in self:
-			return super(IDict, self).get(key, *args, **kwargs)
-		return None
-	
+		return super(IDict, self).get(key, default)
+
 	def index(self, key):
 		k = IDict._key(key)
 		if k not in self:
 			return None
 		return list(self.keys()).index(k)
-	
-	def key_at(self, i: int):
-		if i not in range(len(self)):
-			return None
-		k = list(self.keys())[i]
-		return k
-	
-	def multiget(self, keys=None):
-		if not keys:
-			return None
-		return [self.get(i) for i in keys]
-	
-	def multipop(self, keys):
-		if not keys:
-			return None
-		for i in keys:
-			self.pop(i)
-	
-	def pop(self, key, *args, **kwargs):
+
+	def pop(self, key, *args):
 		key = IDict._key(key)
-		if key in self:
-			return super(IDict, self).pop(key, *args, **kwargs)
-		return None
-	
+		return super(IDict, self).pop(key, *args)
+
 	def setdefault(self, key, val=None):
 		key = IDict._key(key)
 		return super(IDict, self).setdefault(key, val)
-	
-	def update(self, obj=None):
-		if not obj:
-			return None
-		
-		if isinstance(obj, dict):
-			obj = obj.items()
-		
-		for key, val in obj:
-			key = IDict._key(key)
-			super(IDict, self).update({key: val})
-	
-	def value_at(self, i: int):
-		if i not in range(len(self)):
-			return None
-		return list(self.values())[i]
+
+	def update(self, obj=None, **kwargs):
+		if obj:
+			items = obj.items() if isinstance(obj, abc.Mapping) else obj
+			for key, val in items:
+				super(IDict, self).__setitem__(IDict._key(key), val)
+		for key, val in kwargs.items():
+			super(IDict, self).__setitem__(IDict._key(key), val)
 
 def kb_to_mb_str(val):
 	try:
@@ -1065,31 +859,6 @@ def lcid_to_locale(lcid):
 	
 	return None
 
-def locale_to_lcid(locale_id):
-	if not isinstance(locale_id, str):
-		return None
-	
-	inverted_map = {lang_tag: int(code, 16) for code, (lang_tag, _) in LCID_TO_LOCALE.items()}
-	
-	if locale_id in inverted_map:
-		return inverted_map[locale_id]
-	
-	return None
-
-def get_timezone_display_name(wmi_timezone_props):
-	try:
-		if not wmi_timezone_props:
-			return ''
-		caption = wmi_timezone_props.get('Caption', {}).get('value', '')
-		desc = wmi_timezone_props.get('Description', {}).get('value', '')
-		if caption:
-			return caption
-		if desc:
-			return desc
-		return ''
-	except Exception:
-		return ''
-
 def resolve_time_zone(tz_offset):
 	try:
 		if tz_offset is None or tz_offset == '':
@@ -1108,25 +877,31 @@ def parse_hashes(hash_string):
 	nthash = None
 	auth_aes_key = None
 	if hash_string:
-		if len(hash_string.strip()) == 32:
-			nthash = hash_string
+		cleaned = hash_string.strip()
+		if ":" in cleaned:
+			lm_part, nt_part = cleaned.split(":", 1)
+			lm_part = lm_part.strip()
+			nt_part = nt_part.strip()
+			if not re.fullmatch(r'[0-9a-fA-F]{32}', nt_part) or (lm_part and not re.fullmatch(r'[0-9a-fA-F]{32}', lm_part)):
+				raise ValueError("Invalid hash string")
+			lmhash = lm_part or "AAD3B435B51404EEAAD3B435B51404EE"
+			nthash = nt_part
+		elif re.fullmatch(r'[0-9a-fA-F]{32}', cleaned):
+			nthash = cleaned
 			lmhash = "AAD3B435B51404EEAAD3B435B51404EE"
-		elif ":" in hash_string:
-			lmhash, nthash = hash_string.split(":", 1)
-		elif len(hash_string.strip()) > 33:
-			auth_aes_key = hash_string
+		elif re.fullmatch(r'[0-9a-fA-F]{64}', cleaned):
+			auth_aes_key = cleaned
 		else:
 			raise ValueError("Invalid hash string")
-	
-	if lmhash is None or lmhash == '':
-		lmhash = "AAD3B435B51404EEAAD3B435B51404EE"
-	
+
 	return {'lmhash': lmhash, 'nthash': nthash, 'auth_aes_key': auth_aes_key}
 
 def parse_username(username):
 	domain = None
-	if username and ('/' in username or '\\' in username):
-				domain, username = username.replace('/', '\\').split('\\')
+	if not username:
+		return {'domain': None, 'username': username}
+	if '/' in username or '\\' in username:
+		domain, username = username.replace('/', '\\').split('\\', 1)
 	elif '@' in username:
 		username, domain = username.split('@', 1)
 
