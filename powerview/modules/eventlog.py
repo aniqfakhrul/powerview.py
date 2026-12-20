@@ -293,7 +293,10 @@ class EventLogQuery:
         """Connect to EVEN6 RPC endpoint. Try TCP EPM first, fall back to named pipe."""
         # Try TCP via EPM first (required for Server 2025)
         try:
-            string_binding = hept_map(host, even6.MSRPC_UUID_EVEN6, protocol="ncacn_ip_tcp")
+            if hasattr(self.conn, 'get_dynamic_endpoint'):
+                string_binding = self.conn.get_dynamic_endpoint(even6.MSRPC_UUID_EVEN6, host, timeout=10)
+            else:
+                string_binding = hept_map(host, even6.MSRPC_UUID_EVEN6, protocol="ncacn_ip_tcp")
             logging.debug(f"[Get-EventLog] EPM resolved: {string_binding}")
             dce = self.conn.connectRPCTransport(
                 host=host,

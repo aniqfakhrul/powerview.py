@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import contextlib
 import logging
 import ntpath
 import cmd
@@ -158,6 +159,28 @@ class SMBClient:
 	def __init__(self, client):
 		self.client = client
 
+	@contextlib.contextmanager
+	def _srvsvc_dce(self):
+		raw_lock = vars(self.client).get('_smb_lock') if hasattr(self.client, '__dict__') else None
+		lock_ctx = raw_lock if (raw_lock is not None and hasattr(raw_lock, '__enter__')) else contextlib.nullcontext()
+		with lock_ctx:
+			rpctransport = transport.SMBTransport(
+				self.client.getRemoteName(),
+				self.client.getRemoteHost(),
+				filename=r'\srvsvc',
+				smb_connection=self.client
+			)
+			dce = rpctransport.get_dce_rpc()
+			dce.connect()
+			try:
+				dce.bind(srvs.MSRPC_UUID_SRVS)
+				yield dce
+			finally:
+				try:
+					dce.disconnect()
+				except Exception:
+					pass
+
 	def shares(self):
 		if self.client is None:
 			logging.error("[SMBClient: shares] Not logged in")
@@ -169,12 +192,6 @@ class SMBClient:
 		if self.client is None:
 			logging.error("[SMBClient: add_share] Not logged in")
 			return
-		
-		rpctransport = transport.SMBTransport(self.client.getRemoteName(), self.client.getRemoteHost(), filename=r'\srvsvc',
-											  smb_connection=self.client)
-		dce = rpctransport.get_dce_rpc()
-		dce.connect()
-		dce.bind(srvs.MSRPC_UUID_SRVS)
 
 		# Use SHARE_INFO_2 instead of 502 for simpler structure
 		info_2 = srvs.SHARE_INFO_2()
@@ -188,11 +205,12 @@ class SMBClient:
 		info_2['shi2_passwd'] = '\x00'
 		
 		try:
-			resp = srvs.hNetrShareAdd(
-				dce,
-				2,  # Use level 2
-				info_2
-			)
+			with self._srvsvc_dce() as dce:
+				resp = srvs.hNetrShareAdd(
+					dce,
+					2,  # Use level 2
+					info_2
+				)
 			if resp['ErrorCode'] != 0:
 				error_msg = f"Error code: 0x{resp['ErrorCode']:x}"
 				logging.error(f"[SMBClient: add_share] Error adding share: {error_msg}")
@@ -209,14 +227,9 @@ class SMBClient:
 			logging.error("[SMBClient: delete_share] Not logged in")
 			return
 		
-		rpctransport = transport.SMBTransport(self.client.getRemoteName(), self.client.getRemoteHost(), filename=r'\srvsvc',
-											  smb_connection=self.client)
-		dce = rpctransport.get_dce_rpc()
-		dce.connect()
-		dce.bind(srvs.MSRPC_UUID_SRVS)
-		
 		try:
-			resp = srvs.hNetrShareDel(dce, share.replace('/', '\\').replace('\\\\', '\\') + '\x00')
+			with self._srvsvc_dce() as dce:
+				resp = srvs.hNetrShareDel(dce, share.replace('/', '\\').replace('\\\\', '\\') + '\x00')
 			if resp['ErrorCode'] != 0:
 				error_msg = f"Error code: 0x{resp['ErrorCode']:x}"
 				logging.error(f"[SMBClient: delete_share] Error deleting share: {error_msg}")
@@ -233,12 +246,6 @@ class SMBClient:
 			logging.error("[SMBClient: share_info] Not logged in")
 			return
 		
-		rpctransport = transport.SMBTransport(self.client.getRemoteName(), self.client.getRemoteHost(), filename=r'\srvsvc',
-											  smb_connection=self.client)
-		dce = rpctransport.get_dce_rpc()
-		dce.connect()
-		dce.bind(srvs.MSRPC_UUID_SRVS)
-		
 		share_info = {
 			'name': None,
 			'type': None,
@@ -253,27 +260,28 @@ class SMBClient:
 			'sd_info': None
 		}
 
-		try:
-			base_info = srvs.hNetrShareGetInfo(dce, share + '\x00', 1)
-			share_info['name'] = base_info['InfoStruct']['ShareInfo1']['shi1_netname'][:-1]
-			share_info['type'] = base_info['InfoStruct']['ShareInfo1']['shi1_type']
-			share_info['remark'] = base_info['InfoStruct']['ShareInfo1']['shi1_remark'][:-1]
-		except Exception as e:
-			logging.error(f"[SMBClient: share_info] Error getting share info via NetrShareGetInfo(Level 1): {e}")
+		with self._srvsvc_dce() as dce:
+			try:
+				base_info = srvs.hNetrShareGetInfo(dce, share + '\x00', 1)
+				share_info['name'] = base_info['InfoStruct']['ShareInfo1']['shi1_netname'][:-1]
+				share_info['type'] = base_info['InfoStruct']['ShareInfo1']['shi1_type']
+				share_info['remark'] = base_info['InfoStruct']['ShareInfo1']['shi1_remark'][:-1]
+			except Exception as e:
+				logging.error(f"[SMBClient: share_info] Error getting share info via NetrShareGetInfo(Level 1): {e}")
 
-		try:
-			resp = srvs.hNetrShareGetInfo(dce, share + '\x00', 502)
-			share_info['path'] = resp['InfoStruct']['ShareInfo502']['shi502_path'][:-1]
-			share_info['permissions'] = resp['InfoStruct']['ShareInfo502']['shi502_permissions']
-			share_info['max_uses'] = resp['InfoStruct']['ShareInfo502']['shi502_max_uses']
-			share_info['current_uses'] = resp['InfoStruct']['ShareInfo502']['shi502_current_uses']
-			share_info['passwd'] = resp['InfoStruct']['ShareInfo502']['shi502_passwd']
-			share_info['reserved'] = resp['InfoStruct']['ShareInfo502']['shi502_reserved']
-			secDesc = resp['InfoStruct']['ShareInfo502']['shi502_security_descriptor']
-			if secDesc and len(secDesc) > 0:
-				share_info['sd_info'] = AccessControl.parse_sd(secDesc)
-		except Exception as e:
-			logging.error(f"[SMBClient: share_info] Error getting share info via NetrShareGetInfo(Level 502): {e}")
+			try:
+				resp = srvs.hNetrShareGetInfo(dce, share + '\x00', 502)
+				share_info['path'] = resp['InfoStruct']['ShareInfo502']['shi502_path'][:-1]
+				share_info['permissions'] = resp['InfoStruct']['ShareInfo502']['shi502_permissions']
+				share_info['max_uses'] = resp['InfoStruct']['ShareInfo502']['shi502_max_uses']
+				share_info['current_uses'] = resp['InfoStruct']['ShareInfo502']['shi502_current_uses']
+				share_info['passwd'] = resp['InfoStruct']['ShareInfo502']['shi502_passwd']
+				share_info['reserved'] = resp['InfoStruct']['ShareInfo502']['shi502_reserved']
+				secDesc = resp['InfoStruct']['ShareInfo502']['shi502_security_descriptor']
+				if secDesc and len(secDesc) > 0:
+					share_info['sd_info'] = AccessControl.parse_sd(secDesc)
+			except Exception as e:
+				logging.error(f"[SMBClient: share_info] Error getting share info via NetrShareGetInfo(Level 502): {e}")
 		
 		return share_info
 
@@ -300,40 +308,35 @@ class SMBClient:
 			raise Exception(f"[SMBClient: set_share_security] Invalid mask: {mask}")
 		
 		try:
-			rpctransport = transport.SMBTransport(self.client.getRemoteName(), self.client.getRemoteHost(), filename=r'\srvsvc',
-											  smb_connection=self.client)
-			dce = rpctransport.get_dce_rpc()
-			dce.connect()
-			dce.bind(srvs.MSRPC_UUID_SRVS)
-			
-			logging.debug(f"[SMBClient: set_share_security] Getting share security")
-			resp = srvs.hNetrShareGetInfo(dce, share + '\x00', 502)
-			secDesc = resp['InfoStruct']['ShareInfo502']['shi502_security_descriptor']
+			with self._srvsvc_dce() as dce:
+				logging.debug(f"[SMBClient: set_share_security] Getting share security")
+				resp = srvs.hNetrShareGetInfo(dce, share + '\x00', 502)
+				secDesc = resp['InfoStruct']['ShareInfo502']['shi502_security_descriptor']
 
-			if ace_type == 'allow':
-				security_descriptor = AccessControl.add_allow_ace(
-					secDesc,
-					sid,
-					mask
-				)
-			elif ace_type == 'deny':
-				security_descriptor = AccessControl.add_deny_ace(
-					secDesc,
-					sid,
-					mask
-				)
-			else:
-				raise Exception(f"[SMBClient: set_share_security] Invalid ace_type: {ace_type}")
+				if ace_type == 'allow':
+					security_descriptor = AccessControl.add_allow_ace(
+						secDesc,
+						sid,
+						mask
+					)
+				elif ace_type == 'deny':
+					security_descriptor = AccessControl.add_deny_ace(
+						secDesc,
+						sid,
+						mask
+					)
+				else:
+					raise Exception(f"[SMBClient: set_share_security] Invalid ace_type: {ace_type}")
 
-			logging.debug(f"[SMBClient: set_share_security] Setting share security")
-			info_1501 = srvs.SHARE_INFO_1501()
-			info_1501['shi1501_security_descriptor'] = security_descriptor
+				logging.debug(f"[SMBClient: set_share_security] Setting share security")
+				info_1501 = srvs.SHARE_INFO_1501()
+				info_1501['shi1501_security_descriptor'] = security_descriptor
 
-			resp = srvs.hNetrShareSetInfo(dce, share + '\x00', 1501, info_1501)
-			if resp['ErrorCode'] != 0:
-				raise Exception(f"[SMBClient: set_share_security] Error setting share security")
-			else:
-				logging.debug(f"[SMBClient: set_share_security] Successfully set share security")
+				resp = srvs.hNetrShareSetInfo(dce, share + '\x00', 1501, info_1501)
+				if resp['ErrorCode'] != 0:
+					raise Exception(f"[SMBClient: set_share_security] Error setting share security")
+				else:
+					logging.debug(f"[SMBClient: set_share_security] Successfully set share security")
 		except Exception as e:
 			logging.error(f"[SMBClient: set_share_security] Error setting share security: {e}")
 			return False
@@ -346,65 +349,60 @@ class SMBClient:
 			return
 		
 		try:
-			rpctransport = transport.SMBTransport(self.client.getRemoteName(), self.client.getRemoteHost(), filename=r'\srvsvc',
-											  smb_connection=self.client)
-			dce = rpctransport.get_dce_rpc()
-			dce.connect()
-			dce.bind(srvs.MSRPC_UUID_SRVS)
-			
-			logging.debug(f"[SMBClient: remove_share_security] Getting share security")
-			resp = srvs.hNetrShareGetInfo(dce, share + '\x00', 502)
-			secDesc = resp['InfoStruct']['ShareInfo502']['shi502_security_descriptor']
+			with self._srvsvc_dce() as dce:
+				logging.debug(f"[SMBClient: remove_share_security] Getting share security")
+				resp = srvs.hNetrShareGetInfo(dce, share + '\x00', 502)
+				secDesc = resp['InfoStruct']['ShareInfo502']['shi502_security_descriptor']
 
-			mask_value = None
-			if mask:
-				if mask == 'fullcontrol':
-					mask_value = SIMPLE_PERMISSIONS.FullControl.value
-				elif mask == 'modify':
-					mask_value = SIMPLE_PERMISSIONS.Modify.value
-				elif mask == 'readandexecute':
-					mask_value = SIMPLE_PERMISSIONS.ReadAndExecute.value
-				elif mask == 'readandwrite':
-					mask_value = SIMPLE_PERMISSIONS.ReadAndWrite.value
-				elif mask == 'read':
-					mask_value = SIMPLE_PERMISSIONS.Read.value
-				elif mask == 'write':
-					mask_value = SIMPLE_PERMISSIONS.Write.value
+				mask_value = None
+				if mask:
+					if mask == 'fullcontrol':
+						mask_value = SIMPLE_PERMISSIONS.FullControl.value
+					elif mask == 'modify':
+						mask_value = SIMPLE_PERMISSIONS.Modify.value
+					elif mask == 'readandexecute':
+						mask_value = SIMPLE_PERMISSIONS.ReadAndExecute.value
+					elif mask == 'readandwrite':
+						mask_value = SIMPLE_PERMISSIONS.ReadAndWrite.value
+					elif mask == 'read':
+						mask_value = SIMPLE_PERMISSIONS.Read.value
+					elif mask == 'write':
+						mask_value = SIMPLE_PERMISSIONS.Write.value
+					else:
+						raise Exception(f"[SMBClient: remove_share_security] Invalid mask: {mask}")
+
+				ace_type_value = None
+				if ace_type:
+					if ace_type == 'allow':
+						from impacket.ldap import ldaptypes
+						ace_type_value = ldaptypes.ACCESS_ALLOWED_ACE.ACE_TYPE
+					elif ace_type == 'deny':
+						from impacket.ldap import ldaptypes
+						ace_type_value = ldaptypes.ACCESS_DENIED_ACE.ACE_TYPE
+					else:
+						raise Exception(f"[SMBClient: remove_share_security] Invalid ace_type: {ace_type}")
+
+				security_descriptor, removed_count = AccessControl.remove_ace(
+					secDesc,
+					sid,
+					mask_value,
+					ace_type_value
+				)
+
+				if removed_count == 0:
+					logging.warning(f"[SMBClient: remove_share_security] No matching ACEs found to remove")
+					return False
+
+				logging.debug(f"[SMBClient: remove_share_security] Setting share security")
+				info_1501 = srvs.SHARE_INFO_1501()
+				info_1501['shi1501_security_descriptor'] = security_descriptor
+
+				resp = srvs.hNetrShareSetInfo(dce, share + '\x00', 1501, info_1501)
+				if resp['ErrorCode'] != 0:
+					raise Exception(f"[SMBClient: remove_share_security] Error setting share security")
 				else:
-					raise Exception(f"[SMBClient: remove_share_security] Invalid mask: {mask}")
-
-			ace_type_value = None
-			if ace_type:
-				if ace_type == 'allow':
-					from impacket.ldap import ldaptypes
-					ace_type_value = ldaptypes.ACCESS_ALLOWED_ACE.ACE_TYPE
-				elif ace_type == 'deny':
-					from impacket.ldap import ldaptypes
-					ace_type_value = ldaptypes.ACCESS_DENIED_ACE.ACE_TYPE
-				else:
-					raise Exception(f"[SMBClient: remove_share_security] Invalid ace_type: {ace_type}")
-
-			security_descriptor, removed_count = AccessControl.remove_ace(
-				secDesc,
-				sid,
-				mask_value,
-				ace_type_value
-			)
-
-			if removed_count == 0:
-				logging.warning(f"[SMBClient: remove_share_security] No matching ACEs found to remove")
-				return False
-
-			logging.debug(f"[SMBClient: remove_share_security] Setting share security")
-			info_1501 = srvs.SHARE_INFO_1501()
-			info_1501['shi1501_security_descriptor'] = security_descriptor
-
-			resp = srvs.hNetrShareSetInfo(dce, share + '\x00', 1501, info_1501)
-			if resp['ErrorCode'] != 0:
-				raise Exception(f"[SMBClient: remove_share_security] Error setting share security")
-			else:
-				logging.debug(f"[SMBClient: remove_share_security] Successfully removed {removed_count} ACE(s)")
-			return True
+					logging.debug(f"[SMBClient: remove_share_security] Successfully removed {removed_count} ACE(s)")
+				return True
 		except Exception as e:
 			logging.error(f"[SMBClient: remove_share_security] Error removing share security: {e}")
 			return False
@@ -595,23 +593,14 @@ class SMBClient:
 
 				# get security descriptor of the file
 				try:
-					rpctransport = transport.SMBTransport(
-						self.client.getRemoteName(),
-						self.client.getRemoteHost(),
-						filename=r'\srvsvc',
-						smb_connection=self.client
-					)
-					dce = rpctransport.get_dce_rpc()
-					dce.connect()
-					dce.bind(srvs.MSRPC_UUID_SRVS)
-
 					security_flags = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
 
 					if path.startswith('\\'):
 						path = path[1:]  # Remove leading backslash if present
 					path = path.replace('/', '\\')
 
-					resp = srvs.hNetrpGetFileSecurity(dce, share+'\x00', path+'\x00', security_flags)
+					with self._srvsvc_dce() as dce:
+						resp = srvs.hNetrpGetFileSecurity(dce, share+'\x00', path+'\x00', security_flags)
 					if resp and len(resp) > 0:
 						info['sd_info'] = AccessControl.parse_sd(resp)
 				except Exception as rpc_error:
@@ -629,71 +618,62 @@ class SMBClient:
 		
 		path = path.replace('/', '\\')
 		try:
-			rpctransport = transport.SMBTransport(
-				self.client.getRemoteName(),
-				self.client.getRemoteHost(),
-				filename=r'\srvsvc',
-				smb_connection=self.client
-			)
-			dce = rpctransport.get_dce_rpc()
-			dce.connect()
-			dce.bind(srvs.MSRPC_UUID_SRVS)
-
 			security_flags = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
 
 			if path.startswith('\\'):
 				path = path[1:]
 			path = path.replace('/', '\\')
 
-			secDesc = srvs.hNetrpGetFileSecurity(
-				dce, 
-				share+'\x00', 
-				path+'\x00', 
-				security_flags
-			)
-
-			mask = mask.lower()
-			if mask == 'fullcontrol':
-				mask = SIMPLE_PERMISSIONS.FullControl.value
-			elif mask == 'modify':
-				mask = SIMPLE_PERMISSIONS.Modify.value
-			elif mask == 'readandexecute':
-				mask = SIMPLE_PERMISSIONS.ReadAndExecute.value
-			elif mask == 'readandwrite':
-				mask = SIMPLE_PERMISSIONS.ReadAndWrite.value
-			elif mask == 'read':
-				mask = SIMPLE_PERMISSIONS.Read.value
-			elif mask == 'write':
-				mask = SIMPLE_PERMISSIONS.Write.value
-			else:
-				raise Exception(f"[SMBClient: set_file_security] Invalid mask: {mask}")
-
-			if ace_type == 'allow':
-				security_descriptor = AccessControl.add_allow_ace(
-					secDesc,
-					sid,
-					mask
+			with self._srvsvc_dce() as dce:
+				secDesc = srvs.hNetrpGetFileSecurity(
+					dce, 
+					share+'\x00', 
+					path+'\x00', 
+					security_flags
 				)
-			elif ace_type == 'deny':
-				security_descriptor = AccessControl.add_deny_ace(
-					secDesc,
-					sid,
-					mask
-				)
-			else:
-				raise Exception(f"[SMBClient: set_file_security] Invalid ace_type: {ace_type}")
 
-			resp = srvs.hNetrpSetFileSecurity(
-				dce,
-				share+'\x00',
-				path+'\x00',
-				security_flags,
-				security_descriptor
-			)
-			if resp['ErrorCode'] != 0:
-				raise Exception(f"[SMBClient: set_file_security] Error setting file security")
-			else:
-				logging.debug(f"[SMBClient: set_file_security] Successfully set file security")
+				mask = mask.lower()
+				if mask == 'fullcontrol':
+					mask = SIMPLE_PERMISSIONS.FullControl.value
+				elif mask == 'modify':
+					mask = SIMPLE_PERMISSIONS.Modify.value
+				elif mask == 'readandexecute':
+					mask = SIMPLE_PERMISSIONS.ReadAndExecute.value
+				elif mask == 'readandwrite':
+					mask = SIMPLE_PERMISSIONS.ReadAndWrite.value
+				elif mask == 'read':
+					mask = SIMPLE_PERMISSIONS.Read.value
+				elif mask == 'write':
+					mask = SIMPLE_PERMISSIONS.Write.value
+				else:
+					raise Exception(f"[SMBClient: set_file_security] Invalid mask: {mask}")
+
+				if ace_type == 'allow':
+					security_descriptor = AccessControl.add_allow_ace(
+						secDesc,
+						sid,
+						mask
+					)
+				elif ace_type == 'deny':
+					security_descriptor = AccessControl.add_deny_ace(
+						secDesc,
+						sid,
+						mask
+					)
+				else:
+					raise Exception(f"[SMBClient: set_file_security] Invalid ace_type: {ace_type}")
+
+				resp = srvs.hNetrpSetFileSecurity(
+					dce,
+					share+'\x00',
+					path+'\x00',
+					security_flags,
+					security_descriptor
+				)
+				if resp['ErrorCode'] != 0:
+					raise Exception(f"[SMBClient: set_file_security] Error setting file security")
+				else:
+					logging.debug(f"[SMBClient: set_file_security] Successfully set file security")
 			return True
 		except Exception as rpc_error:
 			raise Exception(f"[SMBClient: set_file_security] RPC error: {rpc_error}")
@@ -705,77 +685,68 @@ class SMBClient:
 		
 		path = path.replace('/', '\\')
 		try:
-			rpctransport = transport.SMBTransport(
-				self.client.getRemoteName(),
-				self.client.getRemoteHost(),
-				filename=r'\srvsvc',
-				smb_connection=self.client
-			)
-			dce = rpctransport.get_dce_rpc()
-			dce.connect()
-			dce.bind(srvs.MSRPC_UUID_SRVS)
-
 			security_flags = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
 
 			if path.startswith('\\'):
 				path = path[1:]
 			path = path.replace('/', '\\')
 
-			secDesc = srvs.hNetrpGetFileSecurity(
-				dce, 
-				share+'\x00', 
-				path+'\x00', 
-				security_flags
-			)
+			with self._srvsvc_dce() as dce:
+				secDesc = srvs.hNetrpGetFileSecurity(
+					dce, 
+					share+'\x00', 
+					path+'\x00', 
+					security_flags
+				)
 
-			mask_value = None
-			if mask:
-				if mask == 'fullcontrol':
-					mask_value = SIMPLE_PERMISSIONS.FullControl.value
-				elif mask == 'modify':
-					mask_value = SIMPLE_PERMISSIONS.Modify.value
-				elif mask == 'readandexecute':
-					mask_value = SIMPLE_PERMISSIONS.ReadAndExecute.value
-				elif mask == 'readandwrite':
-					mask_value = SIMPLE_PERMISSIONS.ReadAndWrite.value
-				elif mask == 'read':
-					mask_value = SIMPLE_PERMISSIONS.Read.value
-				elif mask == 'write':
-					mask_value = SIMPLE_PERMISSIONS.Write.value
+				mask_value = None
+				if mask:
+					if mask == 'fullcontrol':
+						mask_value = SIMPLE_PERMISSIONS.FullControl.value
+					elif mask == 'modify':
+						mask_value = SIMPLE_PERMISSIONS.Modify.value
+					elif mask == 'readandexecute':
+						mask_value = SIMPLE_PERMISSIONS.ReadAndExecute.value
+					elif mask == 'readandwrite':
+						mask_value = SIMPLE_PERMISSIONS.ReadAndWrite.value
+					elif mask == 'read':
+						mask_value = SIMPLE_PERMISSIONS.Read.value
+					elif mask == 'write':
+						mask_value = SIMPLE_PERMISSIONS.Write.value
+					else:
+						raise Exception(f"[SMBClient: remove_file_security] Invalid mask: {mask}")
+
+				ace_type_value = None
+				if ace_type:
+					if ace_type == 'allow':
+						ace_type_value = ldaptypes.ACCESS_ALLOWED_ACE.ACE_TYPE
+					elif ace_type == 'deny':
+						ace_type_value = ldaptypes.ACCESS_DENIED_ACE.ACE_TYPE
+					else:
+						raise Exception(f"[SMBClient: remove_file_security] Invalid ace_type: {ace_type}")
+
+				security_descriptor, removed_count = AccessControl.remove_ace(
+					secDesc,
+					sid,
+					mask_value,
+					ace_type_value
+				)
+
+				if removed_count == 0:
+					logging.warning(f"[SMBClient: remove_file_security] No matching ACEs found to remove")
+					return False
+
+				resp = srvs.hNetrpSetFileSecurity(
+					dce,
+					share+'\x00',
+					path+'\x00',
+					security_flags,
+					security_descriptor
+				)
+				if resp['ErrorCode'] != 0:
+					raise Exception(f"[SMBClient: remove_file_security] Error setting file security")
 				else:
-					raise Exception(f"[SMBClient: remove_file_security] Invalid mask: {mask}")
-
-			ace_type_value = None
-			if ace_type:
-				if ace_type == 'allow':
-					ace_type_value = ldaptypes.ACCESS_ALLOWED_ACE.ACE_TYPE
-				elif ace_type == 'deny':
-					ace_type_value = ldaptypes.ACCESS_DENIED_ACE.ACE_TYPE
-				else:
-					raise Exception(f"[SMBClient: remove_file_security] Invalid ace_type: {ace_type}")
-
-			security_descriptor, removed_count = AccessControl.remove_ace(
-				secDesc,
-				sid,
-				mask_value,
-				ace_type_value
-			)
-
-			if removed_count == 0:
-				logging.warning(f"[SMBClient: remove_file_security] No matching ACEs found to remove")
-				return False
-
-			resp = srvs.hNetrpSetFileSecurity(
-				dce,
-				share+'\x00',
-				path+'\x00',
-				security_flags,
-				security_descriptor
-			)
-			if resp['ErrorCode'] != 0:
-				raise Exception(f"[SMBClient: remove_file_security] Error setting file security")
-			else:
-				logging.debug(f"[SMBClient: remove_file_security] Successfully removed {removed_count} ACE(s)")
+					logging.debug(f"[SMBClient: remove_file_security] Successfully removed {removed_count} ACE(s)")
 			return True
 		except Exception as rpc_error:
 			raise Exception(f"[SMBClient: remove_file_security] RPC error: {rpc_error}")

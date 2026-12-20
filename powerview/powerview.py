@@ -748,16 +748,6 @@ class PowerView:
 	def get_localuser(self, computer_name, identity=None, port=445, args=None):
 		entries = list()
 		identity_values = self._resolve_identity_values(identity, args)
-		if len(identity_values) > 1:
-			results = []
-			for ident in identity_values:
-				result = self.get_localuser(computer_name, identity=ident, port=port, args=args)
-				if isinstance(result, list):
-					results.extend(result)
-				elif result:
-					results.append(result)
-			return results
-		identity = identity_values[0] if identity_values else None
 
 		if computer_name is None:
 			computer_name = self.get_server_dns()
@@ -772,16 +762,20 @@ class PowerView:
 		)
 
 		dce = samrobj.connect(computer_name)
+		if dce is None:
+			return
 		samrh = None
 		try:
 			samrh = samrobj.open_handle(dce)
 
 			rids = list()
-			if identity:
-				rid = samrobj.get_object_rid(dce, samrh, identity)
-				if rid is None:
+			if identity_values:
+				for ident in identity_values:
+					rid = samrobj.get_object_rid(dce, samrh, ident)
+					if rid is not None and rid not in rids:
+						rids.append(rid)
+				if not rids:
 					return
-				rids.append(rid)
 			else:
 				users = samrobj.get_all_local_users(dce, samrh)
 				rids = [user['RelativeId'] for user in users]
@@ -3792,11 +3786,15 @@ class PowerView:
 		
 		logging.debug(f"[Enable-EFSRPC] Connecting to {target}")
 
-		with contextlib.suppress(Exception):
+		try:
 			dce = self.conn.get_dynamic_endpoint(EFS_UUID, target, port=port)
-			if dce is None:
-				logging.error("[Enable-EFSRPC] Failed to enable EFSRPC on %s" % (target))
-				return False
+		except Exception as e:
+			logging.error("[Enable-EFSRPC] Failed to enable EFSRPC on %s: %s" % (target, e))
+			return False
+
+		if dce is None:
+			logging.error("[Enable-EFSRPC] Failed to enable EFSRPC on %s" % (target))
+			return False
 
 		logging.info("[Enable-EFSRPC] Successfully enabled EFSRPC on %s" % (target))
 		return True
@@ -5976,7 +5974,7 @@ class PowerView:
 
 		return True
 
-	def get_namedpipes(self, args=None, timeout=5, max_threads=10):
+	def get_namedpipes(self, args=None, timeout=None, max_threads=None):
 		"""
 		Get named pipes from a target computer using parallel processing
 		
@@ -5990,6 +5988,17 @@ class PowerView:
 		"""
 		import concurrent.futures
 		import time
+
+		if timeout is None:
+			timeout = getattr(args, 'timeout', None) if args is not None else None
+			if timeout is None:
+				timeout = 5
+		if max_threads is None:
+			max_threads = getattr(args, 'max_threads', None) if args is not None else None
+			if max_threads is None:
+				max_threads = getattr(args, 'threads', None) if args is not None else None
+			if max_threads is None:
+				max_threads = 10
 		
 		host = ""
 		host_inp = args.computer if args and hasattr(args, 'computer') and args.computer else (args.computername if args and hasattr(args, 'computername') else None)
@@ -6050,6 +6059,7 @@ class PowerView:
 		
 		# Create a cache for pipe check results to avoid duplicate checks
 		pipe_check_cache = {}
+		pipe_cache_lock = threading.Lock()
 		
 		def check_pipe(pipe_name):
 			"""Helper function to check a single pipe with timeout and caching"""
@@ -6064,8 +6074,10 @@ class PowerView:
 			}
 			
 			# Check if we have this result cached
-			if pipe_name in pipe_check_cache:
-				entry["Authenticated"] = pipe_check_cache[pipe_name]
+			with pipe_cache_lock:
+				cached_auth = pipe_check_cache.get(pipe_name)
+			if cached_auth is not None:
+				entry["Authenticated"] = cached_auth
 				return {"attributes": dict(entry)}
 			
 			# First try unauthenticated
@@ -6074,26 +6086,42 @@ class PowerView:
 				host=host, 
 				stringBindings=binding_params[pipe_name]['stringBinding'], 
 				auth=False, 
-				set_authn=True
+				set_authn=True,
+				timeout=timeout
 			)
 			
 			if conn_result:
-				# No authentication required
-				entry["Authenticated"] = f'{bcolors.WARNING}No{bcolors.ENDC}'
-				auth_required = False
-				pipe_check_cache[pipe_name] = entry["Authenticated"]
+				try:
+					# No authentication required
+					entry["Authenticated"] = f'{bcolors.WARNING}No{bcolors.ENDC}'
+					auth_required = False
+					with pipe_cache_lock:
+						pipe_check_cache[pipe_name] = entry["Authenticated"]
+				finally:
+					try:
+						conn_result.disconnect()
+					except Exception:
+						pass
 			
 			# If first attempt failed, try authenticated
 			if auth_required:
 				conn_result = self.conn.connectRPCTransport(
 					host=host, 
 					stringBindings=binding_params[pipe_name]['stringBinding'], 
-					set_authn=True
+					set_authn=True,
+					timeout=timeout
 				)
 				
 				if conn_result:
-					entry["Authenticated"] = f'{bcolors.OKGREEN}Yes{bcolors.ENDC}'
-					pipe_check_cache[pipe_name] = entry["Authenticated"]
+					try:
+						entry["Authenticated"] = f'{bcolors.OKGREEN}Yes{bcolors.ENDC}'
+						with pipe_cache_lock:
+							pipe_check_cache[pipe_name] = entry["Authenticated"]
+					finally:
+						try:
+							conn_result.disconnect()
+						except Exception:
+							pass
 				else:
 					# Pipe not accessible or doesn't exist
 					return None
@@ -6871,44 +6899,48 @@ class PowerView:
 			return
 
 		try:
-			resp = wkst.hNetrWkstaUserEnum(dce,1)
-		except Exception as e:
-			if str(e).find('[Get-NetLoggedOn] Broken pipe') >= 0:
-				# The connection timed-out. Let's try to bring it back next round
-				logging.error('[Get-NetLoggedOn] Connection failed - skipping host!')
-				return
-			elif str(e).upper().find('ACCESS_DENIED'):
-				# We're not admin, bye
-				logging.error('[Get-NetLoggedOn] Access denied - you must be admin to enumerate sessions this way')
+			try:
+				resp = wkst.hNetrWkstaUserEnum(dce, 1)
+			except Exception as e:
+				if 'BROKEN PIPE' in str(e).upper():
+					# The connection timed-out. Let's try to bring it back next round
+					logging.error('[Get-NetLoggedOn] Connection failed - skipping host!')
+					return
+				elif 'ACCESS_DENIED' in str(e).upper():
+					# We're not admin, bye
+					logging.error('[Get-NetLoggedOn] Access denied - you must be admin to enumerate sessions this way')
+					return
+				else:
+					raise
+			
+			try:
+				entries = []
+				users = set()
+
+				computer_addr = host2ip(computer_name, self.nameserver, 3, use_system_ns=self.use_system_nameserver)
+				for i in resp['UserInfo']['WkstaUserInfo']['Level1']['Buffer']:
+					if i['wkui1_username'][-2] == '$':
+						continue
+					users.add((computer_addr, i['wkui1_logon_domain'][:-1], i['wkui1_username'][:-1], i['wkui1_oth_domains'][:-1], i['wkui1_logon_server'][:-1]))
+				for user in list(users):
+					entries.append({
+						"attributes": {
+							"UserName": user[2],
+							"LogonDomain": user[1],
+							"AuthDomains": user[3],
+							"LogonServer": user[4],
+							"ComputerName": user[0],
+						}
+					})
+			except IndexError:
+				logging.info('[Get-NetLoggedOn] No sessions found!')
+
+			return entries
+		finally:
+			try:
 				dce.disconnect()
-				return
-			else:
-				raise
-		
-		try:
-			entries = []
-			users = set()
-
-			computer_addr = host2ip(computer_name, self.nameserver, 3, use_system_ns=self.use_system_nameserver)
-			for i in resp['UserInfo']['WkstaUserInfo']['Level1']['Buffer']:
-				if i['wkui1_username'][-2] == '$':
-					continue
-				users.add((computer_addr, i['wkui1_logon_domain'][:-1], i['wkui1_username'][:-1], i['wkui1_oth_domains'][:-1], i['wkui1_logon_server'][:-1]))
-			for user in list(users):
-				entries.append({
-					"attributes": {
-						"UserName": user[2],
-						"LogonDomain": user[1],
-						"AuthDomains": user[3],
-						"LogonServer": user[4],
-						"ComputerName": user[0],
-					}
-				})
-		except IndexError:
-			logging.info('[Get-NetLoggedOn] No sessions found!')
-
-		dce.disconnect()
-		return entries
+			except Exception:
+				pass
 
 	def get_eventlog(self, computer_name, username=None, password=None, domain=None, lmhash=None, nthash=None, args=None):
 		username, password, domain, lmhash, nthash = self._extract_alt_creds(username, password, domain, lmhash, nthash, args)
@@ -7090,18 +7122,21 @@ class PowerView:
 				"WindowsVersion": resolve_windows_version(resp['WkstaInfo']['WkstaInfo100']['wki100_ver_major'], resp['WkstaInfo']['WkstaInfo100']['wki100_ver_minor']),
 			}
 		except Exception as e:
-			if str(e).find('[Get-ComputerInfo] Broken pipe') >= 0:
+			if 'BROKEN PIPE' in str(e).upper():
 				logging.error('[Get-ComputerInfo] Connection failed - skipping host!')
 				return
-			elif str(e).upper().find('ACCESS_DENIED'):
+			elif 'ACCESS_DENIED' in str(e).upper():
 				logging.error('[Get-ComputerInfo] Access denied - you must be admin to enumerate sessions this way')
-				dce.disconnect()
 				return
 			else:
 				raise
 		finally:
-			dce.disconnect()
+			try:
+				dce.disconnect()
+			except Exception:
+				pass
 
+		dcom, wmi_conn = None, None
 		try:
 			dcom, wmi_conn = self.conn.init_wmi_session(computer_name)
 			if not dcom or not wmi_conn:
@@ -7167,7 +7202,6 @@ class PowerView:
 						else:
 							raise
 		except Exception as e:
-			self.conn.disconnect_wmi_session()
 			if self.args.stack_trace:
 				raise
 
@@ -7177,9 +7211,10 @@ class PowerView:
 			else:
 				logging.error(f"[Get-ComputerInfo] WMI query failed: {e}")
 		finally:
-			self.conn.disconnect_wmi_session()
+			if dcom is not None or wmi_conn is not None:
+				self.conn.disconnect_wmi_session(dcom=dcom, wmi_conn=wmi_conn)
 
-			entries.append({
+		entries.append({
 			"attributes": attributes
 		})
 
@@ -7242,13 +7277,16 @@ class PowerView:
 		if not target:
 			return False
 		stringBinding = KNOWN_PROTOCOLS[port]['bindstr'] % target
-		dce = self.conn.connectRPCTransport(host=target, stringBindings=stringBinding)
+		dce = self.conn.connectRPCTransport(
+			host=target,
+			stringBindings=stringBinding,
+			interface_uuid=scmr.MSRPC_UUID_SCMR,
+			port=port,
+		)
 
 		if not dce:
-			logging.error("[Set-NetService] Failed to connect to %s" % (computer_name))
+			logging.error("[Remove-NetService] Failed to connect to %s" % (computer_name))
 			return False
-
-		dce.bind(scmr.MSRPC_UUID_SCMR)
 
 		try:
 			res = scmr.hROpenSCManagerW(dce)
@@ -7263,11 +7301,15 @@ class PowerView:
 
 			logging.debug(f"[Remove-NetService] Closing service handle {service_name} on {computer_name}")
 			scmr.hRCloseServiceHandle(dce, scManagerHandle)
-			dce.disconnect()
 			return True
 		except Exception as e:
 			logging.error("[Remove-NetService] %s" % (str(e)))
 			return False
+		finally:
+			try:
+				dce.disconnect()
+			except Exception:
+				pass
 
 	def stop_netservice(self,
 		computer_name,
@@ -7292,13 +7334,16 @@ class PowerView:
 		if not target:
 			return False
 		stringBinding = KNOWN_PROTOCOLS[port]['bindstr'] % target
-		dce = self.conn.connectRPCTransport(host=target, stringBindings=stringBinding)
+		dce = self.conn.connectRPCTransport(
+			host=target,
+			stringBindings=stringBinding,
+			interface_uuid=scmr.MSRPC_UUID_SCMR,
+			port=port,
+		)
 
 		if not dce:
-			logging.error("[Set-NetService] Failed to connect to %s" % (computer_name))
+			logging.error("[Stop-NetService] Failed to connect to %s" % (computer_name))
 			return False
-
-		dce.bind(scmr.MSRPC_UUID_SCMR)
 
 		try:
 			res = scmr.hROpenSCManagerW(dce)
@@ -7314,10 +7359,14 @@ class PowerView:
 			logging.debug(f"[Stop-NetService] Closing service handle {service_name} on {computer_name}")
 			scmr.hRCloseServiceHandle(dce, serviceHandle)
 			scmr.hRCloseServiceHandle(dce, scManagerHandle)
-			dce.disconnect()
 			return True
 		except Exception as e:
 			raise ValueError("[Stop-NetService] %s" % (str(e)))
+		finally:
+			try:
+				dce.disconnect()
+			except Exception:
+				pass
 
 	def start_netservice(self,
 		computer_name,
@@ -7342,13 +7391,16 @@ class PowerView:
 		if not target:
 			return False
 		stringBinding = KNOWN_PROTOCOLS[port]['bindstr'] % target
-		dce = self.conn.connectRPCTransport(host=target, stringBindings=stringBinding)
+		dce = self.conn.connectRPCTransport(
+			host=target,
+			stringBindings=stringBinding,
+			interface_uuid=scmr.MSRPC_UUID_SCMR,
+			port=port,
+		)
 
 		if not dce:
-			logging.error("[Set-NetService] Failed to connect to %s" % (computer_name))
+			logging.error("[Start-NetService] Failed to connect to %s" % (computer_name))
 			return False
-
-		dce.bind(scmr.MSRPC_UUID_SCMR)
 
 		try:
 			res = scmr.hROpenSCManagerW(dce)
@@ -7364,10 +7416,36 @@ class PowerView:
 			logging.debug(f"[Start-NetService] Closing service handle {service_name} on {computer_name}")
 			scmr.hRCloseServiceHandle(dce, serviceHandle)
 			scmr.hRCloseServiceHandle(dce, scManagerHandle)
-			dce.disconnect()
 			return True
 		except Exception as e:
 			raise ValueError("[Start-NetService] %s" % (str(e)))
+		finally:
+			try:
+				dce.disconnect()
+			except Exception:
+				pass
+
+	@staticmethod
+	def _encrypt_service_password(dce, conn, target, password):
+		if not password:
+			return NULL
+		smb_conn = None
+		try:
+			rpc_transport = dce.get_rpc_transport()
+			if rpc_transport is not None and hasattr(rpc_transport, 'get_smb_connection'):
+				smb_conn = rpc_transport.get_smb_connection()
+		except Exception:
+			smb_conn = None
+		if not smb_conn:
+			smb_conn = conn.init_smb_session(target)
+		if not smb_conn:
+			raise RuntimeError(f"Failed to obtain SMB session key for {target}")
+		key = smb_conn.getSessionKey()
+		try:
+			encoded = (password + '\x00').encode('utf-16le')
+		except UnicodeDecodeError:
+			encoded = (password + '\x00').decode(sys.getfilesystemencoding()).encode('utf-16le')
+		return encryptSecret(key, encoded)
 
 	def add_netservice(self,
 		computer_name,
@@ -7397,17 +7475,6 @@ class PowerView:
 		start_type = scmr.SERVICE_AUTO_START if start_type is None else int(start_type)
 		error_control = scmr.SERVICE_ERROR_IGNORE if error_control is None else int(error_control)
 		service_start_name = service_start_name + '\x00' if service_start_name else NULL
-		if password:
-			client = self.conn.init_smb_session(computer_name)
-			key = client.getSessionKey()
-			try:
-				password = (password+'\x00').encode('utf-16le')
-			except UnicodeDecodeError:
-				import sys
-				password = (password+'\x00').decode(sys.getfilesystemencoding()).encode('utf-16le')
-			password = encryptSecret(key, password)
-		else:
-			password = NULL
 
 		if delayed_start and start_type != scmr.SERVICE_AUTO_START:
 			logging.warning(f"[Add-NetService] Delayed start is only supported for auto-start services.")
@@ -7422,15 +7489,19 @@ class PowerView:
 		if not target:
 			return False
 		stringBinding = KNOWN_PROTOCOLS[port]['bindstr'] % target
-		dce = self.conn.connectRPCTransport(host=target, stringBindings=stringBinding)
+		dce = self.conn.connectRPCTransport(
+			host=target,
+			stringBindings=stringBinding,
+			interface_uuid=scmr.MSRPC_UUID_SCMR,
+			port=port,
+		)
 
 		if not dce:
-			logging.error("[Set-NetService] Failed to connect to %s" % (computer_name))
+			logging.error("[Add-NetService] Failed to connect to %s" % (computer_name))
 			return False
 
-		dce.bind(scmr.MSRPC_UUID_SCMR)
-
 		try:
+			encrypted_password = self._encrypt_service_password(dce, self.conn, target, password)
 			res = scmr.hROpenSCManagerW(dce)
 			scManagerHandle = res['lpScHandle']
 
@@ -7444,7 +7515,7 @@ class PowerView:
 				dwErrorControl=error_control,
 				lpBinaryPathName=binary_path,
 				lpServiceStartName=service_start_name,
-				lpPassword=password
+				lpPassword=encrypted_password
 			)
 			if resp['ErrorCode'] != 0:
 				logging.error(f"[Add-NetService] Failed to add service {service_name} to {computer_name}: {resp['ErrorMessage']}")
@@ -7471,10 +7542,14 @@ class PowerView:
 
 			logging.debug(f"[Add-NetService] Closing service handle {service_name} on {computer_name}")
 			scmr.hRCloseServiceHandle(dce, scManagerHandle)
-			dce.disconnect()
 			return True
 		except Exception as e:
 			raise ValueError("[Add-NetService] %s" % (str(e)))
+		finally:
+			try:
+				dce.disconnect()
+			except Exception:
+				pass
 
 	def set_netservice(self,
 		computer_name,
@@ -7509,13 +7584,16 @@ class PowerView:
 		if not target:
 			return False
 		stringBinding = KNOWN_PROTOCOLS[port]['bindstr'] % target
-		dce = self.conn.connectRPCTransport(host=target, stringBindings=stringBinding)
+		dce = self.conn.connectRPCTransport(
+			host=target,
+			stringBindings=stringBinding,
+			interface_uuid=scmr.MSRPC_UUID_SCMR,
+			port=port,
+		)
 
 		if not dce:
 			logging.error("[Set-NetService] Failed to connect to %s" % (computer_name))
 			return False
-
-		dce.bind(scmr.MSRPC_UUID_SCMR)
 
 		try:
 			res = scmr.hROpenSCManagerW(dce)
@@ -7533,17 +7611,7 @@ class PowerView:
 			delayed_start = delayed_start if delayed_start else False
 			error_control = scmr.SERVICE_ERROR_IGNORE if error_control is None else int(error_control)
 			service_start_name = service_start_name + '\x00' if service_start_name else NULL
-			if password:
-				client = self.conn.init_smb_session(computer_name)
-				key = client.getSessionKey()
-				try:
-					password = (password+'\x00').encode('utf-16le')
-				except UnicodeDecodeError:
-					import sys
-					password = (password+'\x00').decode(sys.getfilesystemencoding()).encode('utf-16le')
-				password = encryptSecret(key, password)
-			else:
-				password = NULL
+			encrypted_password = self._encrypt_service_password(dce, self.conn, target, password)
 
 			logging.debug(f"[Set-NetService] Changing service config {service_name} on {computer_name}")
 
@@ -7559,7 +7627,7 @@ class PowerView:
 				NULL,
 				0,
 				service_start_name,
-				password,
+				encrypted_password,
 				0,
 				display
 			)
@@ -7585,11 +7653,15 @@ class PowerView:
 			logging.debug(f"[Set-NetService] Closing service handle {service_name} on {computer_name}")
 			scmr.hRCloseServiceHandle(dce, serviceHandle)
 			scmr.hRCloseServiceHandle(dce, scManagerHandle)
-			dce.disconnect()
 
 			return True
 		except Exception as e:
 			raise ValueError("[Set-NetService] %s" % (str(e)))
+		finally:
+			try:
+				dce.disconnect()
+			except Exception:
+				pass
 
 	def get_netservice(self,
 		computer_name,
@@ -7610,13 +7682,16 @@ class PowerView:
 		if not target:
 			return False
 		stringBinding = KNOWN_PROTOCOLS[port]['bindstr'] % target
-		dce = self.conn.connectRPCTransport(host=target, stringBindings=stringBinding)
+		dce = self.conn.connectRPCTransport(
+			host=target,
+			stringBindings=stringBinding,
+			interface_uuid=scmr.MSRPC_UUID_SCMR,
+			port=port,
+		)
 		
 		if not dce:
 			logging.error("[Get-NetService] Failed to connect to %s" % (computer_name))
 			return False
-
-		dce.bind(scmr.MSRPC_UUID_SCMR)
 
 		try:
 			# open service handle
@@ -7654,6 +7729,11 @@ class PowerView:
 
 		except Exception as e:
 			raise ValueError("[Get-NetService] %s" % (str(e)))
+		finally:
+			try:
+				dce.disconnect()
+			except Exception:
+				pass
 
 		edr = EDR()
 		entries = []
@@ -7704,7 +7784,6 @@ class PowerView:
 			logging.error("[Get-NetService] Error enumerating service")
 			return
 
-		dce.disconnect()
 		return entries
 
 	def invoke_messagebox(self, identity=None, session_id=None, title=None, message=None, style=MSGBOX_TYPE.MB_OKCANCEL, timeout=0, dontwait=True, username=None, password=None, domain=None, lmhash=None, nthash=None, port=445, args=None):
@@ -8261,48 +8340,54 @@ class PowerView:
 			return
 
 		try:
-			resp = srvs.hNetrSessionEnum(dce, '\x00', NULL, 10)
-		except Exception as e:
-			if 'rpc_s_access_denied' in str(e):
-				logging.error('[Get-NetSession] Access denied while enumerating Sessions on %s' % (identity))
-			else:
-				logging.error(str(e))
-			return
+			try:
+				resp = srvs.hNetrSessionEnum(dce, '\x00', NULL, 10)
+			except Exception as e:
+				if 'rpc_s_access_denied' in str(e):
+					logging.error('[Get-NetSession] Access denied while enumerating Sessions on %s' % (identity))
+				else:
+					logging.error(str(e))
+				return
 
-		sessions = []
-		for session in resp['InfoStruct']['SessionInfo']['Level10']['Buffer']:
-			ip = session['sesi10_cname'][:-1]
-			userName = session['sesi10_username'][:-1]
-			timeActive = session['sesi10_time']
-			if timeActive >= 3600:
-				hours = timeActive // 3600
-				minutes = (timeActive % 3600) // 60
-				seconds = timeActive % 60
-				timeActive = f"{hours} hours, {minutes} minutes, {seconds} seconds"
-			else:
-				timeActive = f"{timeActive} seconds"
-			idleTime = session['sesi10_idle_time']
-			if idleTime >= 60:
-				idleMinutes = idleTime // 60
-				remainingSeconds = idleTime % 60
-				idleTime = f"{idleMinutes} minutes, {remainingSeconds} seconds"
-			else:
-				idleTime = f"{idleTime} seconds"
+			sessions = []
+			for session in resp['InfoStruct']['SessionInfo']['Level10']['Buffer']:
+				ip = session['sesi10_cname'][:-1]
+				userName = session['sesi10_username'][:-1]
+				timeActive = session['sesi10_time']
+				if timeActive >= 3600:
+					hours = timeActive // 3600
+					minutes = (timeActive % 3600) // 60
+					seconds = timeActive % 60
+					timeActive = f"{hours} hours, {minutes} minutes, {seconds} seconds"
+				else:
+					timeActive = f"{timeActive} seconds"
+				idleTime = session['sesi10_idle_time']
+				if idleTime >= 60:
+					idleMinutes = idleTime // 60
+					remainingSeconds = idleTime % 60
+					idleTime = f"{idleMinutes} minutes, {remainingSeconds} seconds"
+				else:
+					idleTime = f"{idleTime} seconds"
 
-			if userName[-1] == "$":
-				continue
+				if userName[-1] == "$":
+					continue
 
-			sessions.append({
-				"attributes": {
-					"IP": ip,
-					"Username": userName,
-					"Time Active": timeActive,
-					"Idle Time": idleTime,
-					"Computer": identity,
-					}
-				})
+				sessions.append({
+					"attributes": {
+						"IP": ip,
+						"Username": userName,
+						"Time Active": timeActive,
+						"Idle Time": idleTime,
+						"Computer": identity,
+						}
+					})
 
-		return sessions
+			return sessions
+		finally:
+			try:
+				dce.disconnect()
+			except Exception:
+				pass
 
 	def remove_netsession(self, computer=None, target_session=None, username=None, password=None, domain=None, lmhash=None, nthash=None, port=445, args=None):
 		if not computer and not target_session:
@@ -8359,6 +8444,11 @@ class PowerView:
 			else:
 				logging.error(str(e))
 			return
+		finally:
+			try:
+				dce.disconnect()
+			except Exception:
+				pass
 
 		logging.info(f"[Remove-NetSession] Session {target_session} removed from {computer}")
 		return True

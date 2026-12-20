@@ -38,6 +38,7 @@ from powerview.utils.certificate import (
 	key_to_pem,
 	cert_to_pem
 )
+import contextlib
 import hashlib
 import random
 import ssl
@@ -1024,6 +1025,8 @@ class CONNECTION:
 
 		self.wmi_conn = None
 		self.dcom = None
+		self._wmi_sessions = []
+		self._wmi_lock = threading.Lock()
 		self.TGT = None
 		self.TGS = None
 
@@ -1623,7 +1626,7 @@ class CONNECTION:
 			except Exception as e:
 				logging.error(f"Error shutting down relay server: {str(e)}")
 
-		if getattr(self, 'wmi_conn', None) or getattr(self, 'dcom', None):
+		if getattr(self, 'wmi_conn', None) or getattr(self, 'dcom', None) or getattr(self, '_wmi_sessions', None):
 			self.disconnect_wmi_session()
 
 	@session_locked
@@ -2829,18 +2832,20 @@ class CONNECTION:
 		auth=True,
 		set_authn=False,
 		authn_level=None,
-		raise_exceptions=False
+		raise_exceptions=False,
+		timeout=10,
 	):
-		if self.stack_trace:
+		if getattr(self, 'stack_trace', False):
 			raise_exceptions = True
 
 		if not host:
 			host = self.dc_ip
 
 		explicit_creds = any(v is not None for v in (username, password, lmhash, nthash))
+		default_domain = self._bind_domain()
 
 		if not domain:
-			domain = getattr(self, 'auth_domain', self.domain)
+			domain = default_domain
 
 		if not username:
 			username = self.username
@@ -2851,7 +2856,8 @@ class CONNECTION:
 			elif '@' in username:
 				username, domain = username.split('@', 1)
 
-		if explicit_creds:
+		domain_changed = bool(domain and default_domain and domain.casefold() != default_domain.casefold())
+		if explicit_creds or domain_changed:
 			password = password or ''
 			nthash = nthash or ''
 			lmhash = lmhash or ''
@@ -2869,56 +2875,134 @@ class CONNECTION:
 		logging.debug(f"[RPCTransport] Using credentials: {username}, **********, {domain}, {lmhash}, {nthash}")
 
 		if not stringBindings:
-			stringBindings = epm.hept_map(host, samr.MSRPC_UUID_SAMR, protocol ='ncacn_ip_tcp')
+			stringBindings = self.get_dynamic_endpoint(samr.MSRPC_UUID_SAMR, host, timeout=timeout)
 
-		logging.debug(f"[RPCTransport] Connecting to {stringBindings}")
-		rpctransport = transport.DCERPCTransportFactory(stringBindings)
-		if port is not None:
-			rpctransport.set_dport(port)
+		is_named_pipe = isinstance(stringBindings, str) and stringBindings.lower().startswith('ncacn_np:')
+		last_pooled_smb = None
 
-		if hasattr(rpctransport, 'set_credentials') and auth:
-			rpctransport.set_credentials(username, password, domain, lmhash, nthash, aesKey=aes_key, TGT=tgt)
+		def _build_and_connect(force_new_smb=False):
+			nonlocal last_pooled_smb
+			last_pooled_smb = None
+			logging.debug(f"[RPCTransport] Connecting to {stringBindings}")
+			rpctransport = transport.DCERPCTransportFactory(stringBindings)
+			if port is not None:
+				rpctransport.set_dport(port)
+			if hasattr(rpctransport, 'set_connect_timeout'):
+				rpctransport.set_connect_timeout(timeout)
 
-		if hasattr(rpctransport, 'set_kerberos') and use_kerberos and auth:
-			rpctransport.set_kerberos(use_kerberos, kdcHost=self.kdcHost)
+			pooled_smb = None
+			smb_lock = None
+			if (
+				auth
+				and is_named_pipe
+				and hasattr(rpctransport, 'set_smb_connection')
+				and getattr(self, '_smb_pool', None) is not None
+				and (port is None or port == 445)
+			):
+				smb_kwargs = dict(timeout=timeout, force_new=force_new_smb, show_exceptions=False)
+				if explicit_creds or domain_changed:
+					smb_kwargs.update(
+						username=username,
+						password=password,
+						domain=domain,
+						lmhash=lmhash,
+						nthash=nthash,
+					)
+				pooled_smb = self.init_smb_session(host, **smb_kwargs)
+				last_pooled_smb = pooled_smb
+				if pooled_smb is not None:
+					rpctransport.set_smb_connection(pooled_smb)
+					raw_lock = vars(pooled_smb).get('_smb_lock') if hasattr(pooled_smb, '__dict__') else None
+					if raw_lock is not None and hasattr(raw_lock, '__enter__'):
+						smb_lock = raw_lock
+						for _method_name in ('connect', 'send', 'recv', 'disconnect'):
+							_orig = getattr(rpctransport, _method_name, None)
+							if callable(_orig):
+								def _make_locked(fn, lock):
+									def _locked(*args, **kwargs):
+										with lock:
+											return fn(*args, **kwargs)
+									return _locked
+								setattr(rpctransport, _method_name, _make_locked(_orig, smb_lock))
 
-		if host:
-			rpctransport.setRemoteHost(host)
-			if use_kerberos and is_ipaddress(host) and self.kdcHost and is_valid_fqdn(self.kdcHost):
-				rpctransport.setRemoteName(self.kdcHost)
+			if pooled_smb is None:
+				if hasattr(rpctransport, 'set_credentials') and auth:
+					rpctransport.set_credentials(username, password, domain, lmhash, nthash, aesKey=aes_key, TGT=tgt)
+				if hasattr(rpctransport, 'set_kerberos') and use_kerberos and auth:
+					rpctransport.set_kerberos(use_kerberos, kdcHost=self.kdcHost)
+				if host:
+					remote_host = host
+					if use_kerberos and not is_ipaddress(host):
+						nameserver = getattr(self, 'nameserver', None)
+						use_system_ns = getattr(self, 'use_system_ns', False)
+						if nameserver or use_system_ns:
+							resolved = host2ip(host, nameserver=nameserver, dns_timeout=min(timeout, 3), use_system_ns=use_system_ns, no_prompt=True)
+							if resolved and is_ipaddress(resolved):
+								remote_host = resolved
+						if hasattr(rpctransport, 'setRemoteName'):
+							rpctransport.setRemoteName(host)
+					rpctransport.setRemoteHost(remote_host)
+					if (
+						use_kerberos
+						and is_ipaddress(host)
+						and host == getattr(self, 'dc_ip', None)
+						and self.kdcHost
+						and is_valid_fqdn(self.kdcHost)
+					):
+						rpctransport.setRemoteName(self.kdcHost)
 
-		dce = rpctransport.get_dce_rpc()
-		if use_kerberos:
-			dce.set_auth_type(RPC_C_AUTHN_GSS_NEGOTIATE)
+			dce = rpctransport.get_dce_rpc()
+			if auth:
+				if use_kerberos:
+					dce.set_auth_type(RPC_C_AUTHN_GSS_NEGOTIATE)
+				if authn_level is not None:
+					dce.set_auth_level(authn_level)
+				elif set_authn:
+					if not use_kerberos:
+						dce.set_auth_type(RPC_C_AUTHN_WINNT)
+					dce.set_auth_level(RPC_C_AUTHN_LEVEL_PKT_PRIVACY)
+			elif authn_level is not None:
+				dce.set_auth_level(authn_level)
 
-		if authn_level is not None:
-			dce.set_auth_level(authn_level)
-		elif set_authn:
-			if not use_kerberos:
-				dce.set_auth_type(RPC_C_AUTHN_WINNT)
-			dce.set_auth_level(RPC_C_AUTHN_LEVEL_PKT_PRIVACY)
-
-		try:
-			dce.connect()
-			if interface_uuid:
-				dce.bind(interface_uuid)
+			try:
+				dce.connect()
+				if interface_uuid:
+					dce.bind(interface_uuid)
+			except Exception:
+				try:
+					dce.disconnect()
+				except Exception:
+					pass
+				raise
 			return dce
+
+		dce = None
+		try:
+			dce = _build_and_connect(force_new_smb=False)
+			return dce
+		except OSError as e:
+			# Retry once with a fresh SMB session if a reused pooled socket went stale
+			if last_pooled_smb is not None and getattr(self, '_smb_pool', None) is not None:
+				self._smb_pool.invalidate_connection(last_pooled_smb)
+				try:
+					dce = _build_and_connect(force_new_smb=True)
+					return dce
+				except Exception as retry_err:
+					e = retry_err
+			logging.debug(f"[RPCTransport:OSError] {str(e)}")
+			if raise_exceptions:
+				raise e
+			return None
 		except SessionError as e:
-			try: dce.disconnect()
-			except Exception: pass
 			logging.debug(f"[RPCTransport:SessionError] {str(e)}")
 			if raise_exceptions:
 				raise e
-			else:
-				return
+			return None
 		except Exception as e:
-			try: dce.disconnect()
-			except Exception: pass
 			logging.debug(f"[RPCTransport:Exception] {str(e)}")
 			if raise_exceptions:
 				raise e
-			else:
-				return
+			return None
 
 	def connectEVEN6(self, host, username=None, password=None, domain=None, lmhash=None, nthash=None):
 		"""Connect to EVEN6 RPC endpoint and return an EventLogQuery instance.
@@ -2933,15 +3017,14 @@ class CONNECTION:
 		return None
 
 	def init_wmi_session(self, target, username=None, password=None, domain=None, lmhash=None, nthash=None, aesKey=None, do_kerberos=None, namespace='//./root/cimv2'):
-		if self.wmi_conn or self.dcom:
-			self.disconnect_wmi_session()
 		use_kerberos = do_kerberos if do_kerberos is not None else getattr(self, 'use_kerberos', False)
 		explicit_creds = any(v is not None for v in (username, password, lmhash, nthash, aesKey))
-		self.dcom = DCOMConnection(
+		eff_domain = domain if domain is not None else self._bind_domain()
+		dcom = DCOMConnection(
 				target,
 				username if username is not None else self.username,
 				password if password is not None else ('' if explicit_creds else self.password),
-				domain if domain is not None else self.domain,
+				eff_domain,
 				lmhash if lmhash is not None else ('' if explicit_creds else self.lmhash),
 				nthash if nthash is not None else ('' if explicit_creds else self.nthash),
 				aesKey if aesKey is not None else ('' if explicit_creds else getattr(self, 'auth_aes_key', None)),
@@ -2950,43 +3033,85 @@ class CONNECTION:
 				doKerberos=use_kerberos,
 				kdcHost=getattr(self, 'kdcHost', None) if use_kerberos else None
 			)
+		wmi_conn = None
 		try:
-			iInterface = self.dcom.CoCreateInstanceEx(wmi.CLSID_WbemLevel1Login, wmi.IID_IWbemLevel1Login)
+			iInterface = dcom.CoCreateInstanceEx(wmi.CLSID_WbemLevel1Login, wmi.IID_IWbemLevel1Login)
 			iWbemLevel1Login = wmi.IWbemLevel1Login(iInterface)
-			self.wmi_conn = iWbemLevel1Login.NTLMLogin(namespace, NULL, NULL)
+			wmi_conn = iWbemLevel1Login.NTLMLogin(namespace, NULL, NULL)
 			iWbemLevel1Login.RemRelease()
-			return self.dcom, self.wmi_conn
+			wmi_lock = getattr(self, '_wmi_lock', None)
+			if wmi_lock is not None:
+				with wmi_lock:
+					self._wmi_sessions.append((dcom, wmi_conn))
+					self.dcom = dcom
+					self.wmi_conn = wmi_conn
+			else:
+				self.dcom = dcom
+				self.wmi_conn = wmi_conn
+			return dcom, wmi_conn
 		except DCERPCSessionError as e:
 			if hasattr(e, 'error_code') and e.error_code == 0x80041003:
 				logging.debug(f"[init_wmi_session] Access denied (0x80041003): {e}")
-				self.disconnect_wmi_session()
+				self._close_wmi_pair(dcom, wmi_conn)
 				return None, None
-			self.disconnect_wmi_session()
+			self._close_wmi_pair(dcom, wmi_conn)
 			raise
 		except Exception as e:
 			if 'WBEM_E_ACCESS_DENIED' in str(e) or '0x80041003' in str(e):
 				logging.debug(f"[init_wmi_session] Access denied: {e}")
-				self.disconnect_wmi_session()
+				self._close_wmi_pair(dcom, wmi_conn)
 				return None, None
-			self.disconnect_wmi_session()
+			self._close_wmi_pair(dcom, wmi_conn)
 			raise
 
-	def disconnect_wmi_session(self):
+	@staticmethod
+	def _close_wmi_pair(dcom, wmi_conn):
+		if wmi_conn is not None:
+			try:
+				wmi_conn.RemRelease()
+			except Exception as e:
+				logging.debug(f"[disconnect_wmi_session] RemRelease failed: {e}")
+		if dcom is not None:
+			try:
+				dcom.disconnect()
+			except Exception as e:
+				logging.debug(f"[disconnect_wmi_session] dcom.disconnect failed: {e}")
+
+	def disconnect_wmi_session(self, dcom=None, wmi_conn=None):
 		try:
-			if self.wmi_conn:
-				try:
-					self.wmi_conn.RemRelease()
-				except Exception as e:
-					logging.debug(f"[disconnect_wmi_session] RemRelease failed: {e}")
-				finally:
-					self.wmi_conn = None
-			if self.dcom:
-				try:
-					self.dcom.disconnect()
-				except Exception as e:
-					logging.debug(f"[disconnect_wmi_session] dcom.disconnect failed: {e}")
-				finally:
+			wmi_lock = getattr(self, '_wmi_lock', None)
+			if dcom is not None or wmi_conn is not None:
+				if wmi_lock is not None:
+					with wmi_lock:
+						self._wmi_sessions = [
+							pair for pair in getattr(self, '_wmi_sessions', [])
+							if pair[0] is not dcom and pair[1] is not wmi_conn
+						]
+						if self.dcom is dcom:
+							self.dcom = None
+						if self.wmi_conn is wmi_conn:
+							self.wmi_conn = None
+				self._close_wmi_pair(dcom, wmi_conn)
+				return
+
+			pairs = []
+			if wmi_lock is not None:
+				with wmi_lock:
+					pairs = list(getattr(self, '_wmi_sessions', []))
+					self._wmi_sessions = []
+					if self.dcom or self.wmi_conn:
+						if not any(p[0] is self.dcom and p[1] is self.wmi_conn for p in pairs):
+							pairs.append((self.dcom, self.wmi_conn))
 					self.dcom = None
+					self.wmi_conn = None
+			else:
+				if getattr(self, 'dcom', None) or getattr(self, 'wmi_conn', None):
+					pairs.append((getattr(self, 'dcom', None), getattr(self, 'wmi_conn', None)))
+				self.dcom = None
+				self.wmi_conn = None
+
+			for pair_dcom, pair_wmi in pairs:
+				self._close_wmi_pair(pair_dcom, pair_wmi)
 		except Exception as e:
 			logging.debug(f"[disconnect_wmi_session] Unexpected error: {e}")
 

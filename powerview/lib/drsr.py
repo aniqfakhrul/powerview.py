@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 import struct
 
-from impacket.dcerpc.v5 import drsuapi, transport, epm
+from impacket.dcerpc.v5 import drsuapi, epm
 from impacket.dcerpc.v5.rpcrt import (
-	RPC_C_AUTHN_GSS_NEGOTIATE,
 	RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
 	DCERPCException,
 )
@@ -27,60 +26,35 @@ class DRSHandler:
 			target = self.connection.dc_ip
 
 		try:
-			string_binding = epm.hept_map(
-				target,
-				drsuapi.MSRPC_UUID_DRSUAPI,
-				protocol='ncacn_ip_tcp',
-			)
+			if hasattr(self.connection, 'get_dynamic_endpoint'):
+				string_binding = self.connection.get_dynamic_endpoint(
+					drsuapi.MSRPC_UUID_DRSUAPI,
+					target,
+					timeout=10,
+				)
+			else:
+				string_binding = epm.hept_map(
+					target,
+					drsuapi.MSRPC_UUID_DRSUAPI,
+					protocol='ncacn_ip_tcp',
+				)
 		except Exception as e:
 			raise ConnectionError(f"Failed to map DRSUAPI endpoint on {target}: {e}")
 
-		rpctransport = transport.DCERPCTransportFactory(string_binding)
-		auth_domain = (
-			self.connection._bind_domain()
-			if hasattr(self.connection, '_bind_domain')
-			else self.connection.domain
-		)
-		rpctransport.set_credentials(
-			self.connection.username,
-			self.connection.password,
-			auth_domain,
-			self.connection.lmhash,
-			self.connection.nthash,
-			aesKey=getattr(self.connection, 'auth_aes_key', None),
-			TGT=self.connection.TGT,
-		)
-
-		if hasattr(rpctransport, 'set_kerberos') and self.connection.use_kerberos:
-			rpctransport.set_kerberos(True, kdcHost=self.connection.kdcHost)
-			remote_name = getattr(self.connection, 'ldap_address', None)
-			if remote_name and hasattr(rpctransport, 'setRemoteName'):
-				rpctransport.setRemoteName(remote_name)
-
-		rpctransport.setRemoteHost(target)
-
-		dce = None
 		try:
-			dce = rpctransport.get_dce_rpc()
-			if self.connection.use_kerberos:
-				dce.set_auth_type(RPC_C_AUTHN_GSS_NEGOTIATE)
-			dce.set_auth_level(RPC_C_AUTHN_LEVEL_PKT_PRIVACY)
-			dce.connect()
-			dce.bind(drsuapi.MSRPC_UUID_DRSUAPI)
+			dce = self.connection.connectRPCTransport(
+				host=target,
+				stringBindings=string_binding,
+				interface_uuid=drsuapi.MSRPC_UUID_DRSUAPI,
+				authn_level=RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+				raise_exceptions=True,
+			)
 		except DCERPCException as e:
-			if dce is not None:
-				try:
-					dce.disconnect()
-				except Exception:
-					pass
 			raise ConnectionError(f"DRSUAPI RPC connection failed: {e}")
 		except Exception as e:
-			if dce is not None:
-				try:
-					dce.disconnect()
-				except Exception:
-					pass
 			raise ConnectionError(f"Failed to connect to DRSUAPI on {target}: {e}")
+		if not dce:
+			raise ConnectionError(f"Failed to connect to DRSUAPI on {target}")
 
 		# DRSBind
 		request = drsuapi.DRSBind()

@@ -3,7 +3,8 @@ import logging
 from impacket.ldap import ldaptypes
 from impacket.uuid import bin_to_string, string_to_bin
 from impacket.dcerpc.v5 import rrp
-from impacket.smb3 import SessionError
+from impacket.smb3 import SessionError as SMB3SessionError
+from impacket.smbconnection import SessionError
 from ldap3.protocol.formatters.formatters import format_sid
 from ldap3.protocol.microsoft import security_descriptor_control
 from ldap3 import SUBTREE, BASE, LEVEL
@@ -271,26 +272,33 @@ class CAEnum:
 
         entries = {}
 
-        stringBinding = KNOWN_PROTOCOLS[port]['bindstr'] % computer_name
-        computer_name = host2ip(computer_name, self.powerview.conn.nameserver, 3, use_system_ns=self.powerview.conn.use_system_ns)
-        try:
-            dce = self.powerview.conn.connectRPCTransport(host=computer_name, stringBindings=stringBinding)
-        except SessionError as e:
-            logging.warning(f"[CAEnum] Failed to connect to {computer_name}, retrying...")
-            self.get_rrp_config(computer_name, ca)
+        if getattr(self.powerview, 'use_kerberos', False):
+            target = computer_name
+        else:
+            target = host2ip(computer_name, self.powerview.conn.nameserver, 3, use_system_ns=self.powerview.conn.use_system_ns) or computer_name
+
+        stringBinding = KNOWN_PROTOCOLS[port]['bindstr'] % target
+        dce = None
+        for attempt in range(2):
+            try:
+                dce = self.powerview.conn.connectRPCTransport(
+                    host=target,
+                    stringBindings=stringBinding,
+                    interface_uuid=rrp.MSRPC_UUID_RRP,
+                    port=port,
+                )
+                if dce:
+                    break
+            except (SessionError, SMB3SessionError) as e:
+                if attempt == 0:
+                    logging.warning(f"[CAEnum] Failed to connect to {target}, retrying: {e}")
+                    continue
+                logging.error(f"[CAEnum] Failed to connect to {target}: {e}")
+                return False
 
         if not dce:
-            logging.error("[CAEnum] Failed to connect to %s" % (computer_name))
+            logging.error("[CAEnum] Failed to connect to %s" % (target))
             return False
-
-        for _ in range(3):
-            try:
-                dce.connect()
-                _ = dce.bind(rrp.MSRPC_UUID_RRP)
-                break
-            except Exception as e:
-                logging.error("[CAEnum] Failed to bind to %s" % (computer_name))
-                continue
 
         try:
             # Open Local Machine registry handle
@@ -395,8 +403,11 @@ class CAEnum:
             }
         except Exception as e:
             raise ValueError("[CAEnum] %s" % (str(e)))
-
-        dce.disconnect()
+        finally:
+            try:
+                dce.disconnect()
+            except Exception:
+                pass
 
         return entries
 

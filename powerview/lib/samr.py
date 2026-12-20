@@ -66,29 +66,26 @@ class SamrObject:
 
 	def get_all_local_users(self, dce, domain_handle):
 		enumeration_context = 0
-		try:
-			while True:
-				more = False
-				try:
-					response = samr.hSamrEnumerateUsersInDomain(
-						dce,
-						domain_handle,
-						samr.USER_NORMAL_ACCOUNT,
-						enumerationContext=enumeration_context,
-					)
-				except samr.DCERPCSessionError as e:
-					if str(e).find('STATUS_MORE_ENTRIES') >= 0:
-						response = e.get_packet()
-						more = True
-					else:
-						raise
-				for item in response['Buffer']['Buffer']:
-					yield item
-				enumeration_context = response['EnumerationContext']
-				if not more:
-					break
-		finally:
-			self.close_handle(dce, domain_handle)
+		while True:
+			more = False
+			try:
+				response = samr.hSamrEnumerateUsersInDomain(
+					dce,
+					domain_handle,
+					samr.USER_NORMAL_ACCOUNT,
+					enumerationContext=enumeration_context,
+				)
+			except samr.DCERPCSessionError as e:
+				if str(e).find('STATUS_MORE_ENTRIES') >= 0:
+					response = e.get_packet()
+					more = True
+				else:
+					raise
+			for item in response['Buffer']['Buffer']:
+				yield item
+			enumeration_context = response['EnumerationContext']
+			if not more:
+				break
 
 	def get_local_group(self, dce, domain_handle, gid):
 		group_sid = samr.hSamrRidToSid(dce, domain_handle, gid)['Sid']
@@ -145,11 +142,6 @@ class SamrObject:
 			if builtin_handle is not None:
 				try:
 					self.close_handle(dce, builtin_handle)
-				except Exception:
-					pass
-			if domain_handle is not None:
-				try:
-					self.close_handle(dce, domain_handle)
 				except Exception:
 					pass
 
