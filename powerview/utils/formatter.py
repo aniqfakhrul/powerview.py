@@ -1,24 +1,253 @@
 #!/usr/bin/env python3
-from powerview.utils.colors import bcolors
+from powerview.utils.colors import bcolors, Theme, supports_color, style, terminal_columns
 from powerview.utils.logging import LOG
-from powerview.utils.helpers import strip_ansi, convert_to_json_serializable
+from powerview.utils.helpers import ANSI_ESCAPE_RE, is_dn, strip_ansi, convert_to_json_serializable
 from powerview.utils.constants import TABLE_FMT_MAP
 
 import ldap3
+from ldap3.core.exceptions import LDAPInvalidDnError
+from ldap3.utils.dn import parse_dn
 import json
 import re
 import logging
 import base64
 import datetime
+import sys
+import textwrap
 from tabulate import tabulate as table
 from io import StringIO
 import csv
 from collections.abc import Mapping
 
+_RELATIVE_TIME_RE = re.compile(
+    r'^(.+?)\s(\((?:today|in [^)]+|[^)]+ ago)\))$'
+)
+
+_TITLE_KEYS = (
+    'sAMAccountName',
+    'displayName',
+    'GPODisplayName',
+    'cn',
+    'name',
+    'dNSHostName',
+    'Template Name',
+    'CA Name',
+    'ServiceName',
+    'ImageName',
+    'ComputerName',
+    'Host Name',
+    'Hostname',
+    'SourceName',
+    'MemberName',
+    'Partner',
+    'Trust',
+    'TargetName',
+    'UserName',
+    'TargetUserName',
+    'GroupName',
+    'ShareName',
+    'ProcessName',
+    'SessionName',
+    'Channel',
+    'Publisher',
+    'Identity',
+    'Target',
+    'Computer',
+    'TargetDN',
+    'distinguishedName',
+    'ObjectDN',
+    'Owner',
+)
+
+_FLAG_KEYS = frozenset({
+    'useraccountcontrol',
+    'sourceaccountcontrol',
+    'delegatedaccountcontrol',
+    'msds-supportedencryptiontypes',
+})
+_DANGER_FLAGS = frozenset({
+    'DONT_REQ_PREAUTH',
+    'TRUSTED_FOR_DELEGATION',
+    'TRUSTED_TO_AUTH_FOR_DELEGATION',
+    'PASSWD_NOTREQD',
+    'ENCRYPTED_TEXT_PWD_ALLOWED',
+    'USE_DES_KEY_ONLY',
+    'DES-CBC-CRC',
+    'DES-CBC-MD5',
+})
+_WARNING_FLAGS = frozenset({
+    'ACCOUNTDISABLE',
+    'LOCKOUT',
+    'PASSWORD_EXPIRED',
+    'DONT_EXPIRE_PASSWORD',
+    'RC4-HMAC',
+})
+_GOOD_FLAGS = frozenset({
+    'SMARTCARD_REQUIRED',
+    'NOT_DELEGATED',
+})
+
+_RIGHTS_KEYS = frozenset({
+    'activedirectoryrights',
+    'accessmask',
+})
+_DANGER_RIGHTS = frozenset({
+    'genericall',
+    'writedacl',
+    'writeowner',
+    'allextendedrights',
+    'user-force-change-password',
+    'ds-replication-get-changes-all',
+    'ds-replication-get-changes',
+    'ds-replication-get-changes-in-filtered-set',
+})
+_WARNING_RIGHTS = frozenset({
+    'genericwrite',
+    'writeproperty',
+    'extendedright',
+    'self',
+    'self-membership',
+    'createchild',
+    'deletechild',
+    'deletetree',
+})
+
+_STATUS_KEYS = frozenset({
+    'enabled',
+    'isenabled',
+    'status',
+    'state',
+    'accountactive',
+    'authenticated',
+    'protectedfromaccidentaldeletion',
+    'enforced',
+    'linkenabled',
+    'managerapproval',
+    'requiresmanagerapproval',
+    'cleared',
+    'parseerror',
+})
+_STATUS_SUCCESS = frozenset({'true', 'enabled', 'active', 'connected', 'running', 'alive', 'yes'})
+_STATUS_MUTED = frozenset({'false', 'disabled', 'inactive', 'disconnected', 'no'})
+_STATUS_DANGER = frozenset({'stopped', 'dead', 'locked', 'expired', 'error', 'failed', 'down'})
+
+
+def _wrap_ansi(text, limit):
+    """Wrap *text* to *limit* visible columns while preserving ANSI SGR codes."""
+    if not text:
+        return [""]
+
+    # Normalize CRLF / stray CR so terminal output never overwrites the key column.
+    if '\r' in text:
+        text = text.replace('\r\n', '\n').replace('\r', '\n')
+
+    # Fast path for plain strings without ANSI sequences.
+    if '\x1b[' not in text:
+        result = []
+        for paragraph in text.splitlines():
+            if not paragraph or limit <= 0 or len(paragraph) <= limit:
+                result.append(paragraph)
+            elif not paragraph.strip():
+                result.append(paragraph)
+            else:
+                result.extend(
+                    textwrap.wrap(
+                        paragraph,
+                        width=limit,
+                        break_long_words=True,
+                        break_on_hyphens=False,
+                        replace_whitespace=False,
+                        drop_whitespace=True,
+                    ) or [paragraph]
+                )
+        return result or [""]
+
+    if limit <= 0:
+        return text.splitlines() or [text]
+
+    tokens = []
+    pos = 0
+    for match in ANSI_ESCAPE_RE.finditer(text):
+        if match.start() > pos:
+            tokens.append((False, text[pos:match.start()]))
+        tokens.append((True, match.group(0)))
+        pos = match.end()
+    if pos < len(text):
+        tokens.append((False, text[pos:]))
+
+    lines = []
+    cur = []
+    cur_len = 0
+    active_sgr = []
+    last_space_idx = None
+    last_space_sgr = None
+
+    def flush_line(chunks, sgr_state):
+        rendered = "".join(chunks).rstrip(" ")
+        if sgr_state and rendered and not rendered.endswith(Theme.RESET):
+            rendered += Theme.RESET
+        lines.append(rendered)
+
+    for is_escape, tok in tokens:
+        if is_escape:
+            if tok in ('\x1b[0m', '\x1b[m'):
+                active_sgr.clear()
+            else:
+                active_sgr.append(tok)
+            cur.append(tok)
+            continue
+
+        for ch in tok:
+            if ch == '\n':
+                flush_line(cur, active_sgr)
+                cur = ["".join(active_sgr)] if active_sgr else []
+                cur_len = 0
+                last_space_idx = None
+                last_space_sgr = None
+                continue
+            if ch == ' ' and cur_len == 0:
+                continue
+            if cur_len >= limit:
+                if last_space_idx is not None:
+                    before = cur[:last_space_idx]
+                    after = cur[last_space_idx + 1:]
+                    flush_line(before, last_space_sgr)
+                    reopen = "".join(last_space_sgr) if last_space_sgr else ""
+                    cur = ([reopen] if reopen else []) + after
+                    cur_len = len(strip_ansi("".join(after)))
+                    last_space_idx = None
+                    last_space_sgr = None
+                    if ch == ' ' and cur_len == 0:
+                        continue
+                else:
+                    flush_line(cur, active_sgr)
+                    cur = ["".join(active_sgr)] if active_sgr else []
+                    cur_len = 0
+                    last_space_idx = None
+                    last_space_sgr = None
+                    if ch == ' ':
+                        continue
+            if ch == ' ':
+                last_space_idx = len(cur)
+                last_space_sgr = list(active_sgr)
+            cur.append(ch)
+            cur_len += 1
+
+    if cur or not lines:
+        rendered = "".join(cur)
+        if active_sgr and rendered and not rendered.endswith(Theme.RESET):
+            rendered += Theme.RESET
+        lines.append(rendered)
+
+    return lines
+
+
 class FORMATTER:
-    def __init__(self, pv_args, config=None):
+    def __init__(self, pv_args, config=None, color=None):
         self.__newline = '\n'
         self.args = pv_args
+        self._explicit_wrap_length = bool(config and 'wrap_length' in config)
+        self._styled = supports_color(sys.stdout, force=color)
         
         # Default configuration
         self.config = {
@@ -47,6 +276,17 @@ class FORMATTER:
 
     def count(self, entries):
         print(len(entries))
+
+    @classmethod
+    def count_entries(cls, entries, select=None):
+        """Count displayable rows or ACEs for REPL prompt feedback."""
+        if not isinstance(entries, list):
+            return None
+        if isinstance(select, int):
+            entries = cls.slice_entries(entries, select)
+        if entries and any(cls._is_acl(entry) for entry in entries):
+            return sum(len(cls._records(entry)) for entry in entries)
+        return len(entries)
 
     @staticmethod
     def normalize_select(select):
@@ -257,9 +497,10 @@ class FORMATTER:
         , re.IGNORECASE
     )
 
-    def _emit(self, line=""):
-        if getattr(self.args, "outfile", None):
-            LOG.write_to_file(self.args.outfile, line)
+    def _emit(self, line="", file_line=None):
+        if getattr(self.args, "outfile", None) and file_line is not False:
+            raw = line if file_line is None else file_line
+            LOG.write_to_file(self.args.outfile, strip_ansi(raw))
         print(line)
 
     def _warn_if_cached(self, entries):
@@ -324,16 +565,305 @@ class FORMATTER:
             return [text]
         return [text[index:index + length] for index in range(0, len(text), length)]
 
-    def _lines(self, value, inline=False):
+    def _items(self, value, inline=False):
         items = self._text_items(value)
         if inline and isinstance(value, (list, tuple)):
             return [", ".join(items)] if items else []
+        return items
+
+    def _lines(self, value, inline=False):
+        items = self._items(value, inline)
+        if inline and isinstance(value, (list, tuple)):
+            return items
         return [line for item in items for line in self._wrap(item)]
 
     def _visible(self, lines):
         return self.config['show_empty_values'] or any(line.strip() for line in lines)
 
-    def _print_record(self, record, width, keys, inline=False):
+    def _wrap_width(self, prefix_len):
+        if getattr(self.args, "nowrap", False):
+            return None
+        if self._explicit_wrap_length:
+            return self.config['wrap_length']
+        return max(24, terminal_columns(fallback=100) - prefix_len)
+
+    @classmethod
+    def _infer_object_type(cls, record):
+        found, raw_classes = cls._lookup(record, 'objectClass')
+        if not found or not raw_classes:
+            return None, Theme.MUTED
+        if isinstance(raw_classes, (list, tuple, set)):
+            classes = [str(c) for c in raw_classes if c]
+        else:
+            classes = [str(raw_classes)]
+        if not classes:
+            return None, Theme.MUTED
+
+        lower_set = {c.casefold() for c in classes}
+        if 'msds-delegatedmanagedserviceaccount' in lower_set:
+            return 'dmsa', Theme.TYPE_USER
+        if 'msds-groupmanagedserviceaccount' in lower_set:
+            return 'gmsa', Theme.TYPE_USER
+        if 'msds-managedserviceaccount' in lower_set:
+            return 'msa', Theme.TYPE_USER
+        if 'computer' in lower_set:
+            _, uac = cls._lookup(record, 'userAccountControl')
+            uac_str = ", ".join(str(x) for x in uac) if isinstance(uac, (list, tuple)) else str(uac or "")
+            if 'SERVER_TRUST_ACCOUNT' in uac_str:
+                return 'dc', Theme.TYPE_COMPUTER
+            return 'computer', Theme.TYPE_COMPUTER
+        if 'group' in lower_set:
+            return 'group', Theme.TYPE_GROUP
+        if 'user' in lower_set or 'inetorgperson' in lower_set:
+            return 'user', Theme.TYPE_USER
+        if 'contact' in lower_set:
+            return 'contact', Theme.TYPE_USER
+        if 'organizationalunit' in lower_set:
+            return 'ou', Theme.TYPE_OU
+        if 'domaindns' in lower_set or 'domain' in lower_set:
+            return 'domain', Theme.TYPE_DOMAIN
+        if 'trusteddomain' in lower_set:
+            return 'trust', Theme.TYPE_DOMAIN
+        if 'grouppolicycontainer' in lower_set:
+            return 'gpo', Theme.TYPE_OU
+        if 'pkicertificatetemplate' in lower_set:
+            return 'template', Theme.TYPE_OTHER
+        if 'pkienrollmentservice' in lower_set:
+            return 'ca', Theme.TYPE_OTHER
+        if 'dnszone' in lower_set or 'dnsnode' in lower_set:
+            return 'dns', Theme.TYPE_OTHER
+        if 'container' in lower_set or 'builtindomain' in lower_set:
+            return 'container', Theme.TYPE_CONTAINER
+        return classes[-1], Theme.TYPE_OTHER
+
+    @classmethod
+    def _extract_title(cls, record, visible_keys, inline=False):
+        visible_cf = {str(k).casefold() for k in visible_keys}
+        if inline:
+            for candidate in ('SecurityIdentifier', 'IdentityReference', 'ObjectDN'):
+                if candidate.casefold() not in visible_cf:
+                    continue
+                found, val = cls._lookup(record, candidate)
+                if found and val:
+                    text = val[0] if isinstance(val, (list, tuple)) else val
+                    cleaned = strip_ansi(str(text)).strip()
+                    if cleaned:
+                        return cleaned
+            return None
+
+        for candidate in _TITLE_KEYS:
+            if candidate.casefold() not in visible_cf:
+                continue
+            found, val = cls._lookup(record, candidate)
+            if not found or val is None:
+                continue
+            if isinstance(val, (list, tuple)):
+                if not val:
+                    continue
+                text = val[0]
+            else:
+                text = val
+            if isinstance(text, (bytes, bytearray, Mapping)):
+                continue
+            cleaned = strip_ansi(str(text)).strip()
+            if not cleaned:
+                continue
+            if ("," in cleaned and is_dn(cleaned)) or candidate.casefold() in ('distinguishedname', 'targetdn', 'objectdn'):
+                try:
+                    parts = parse_dn(cleaned)
+                    if parts:
+                        return parts[0][1].replace('\\,', ',')
+                except LDAPInvalidDnError:
+                    pass
+            return cleaned
+        return None
+
+    def _format_record_header(self, record, visible_keys, inline=False):
+        title = self._extract_title(record, visible_keys, inline=inline)
+        if not title:
+            return None
+
+        badge_text = None
+        badge_color = Theme.MUTED
+        dot_color = Theme.MUTED
+
+        if inline:
+            _, ace_type = self._lookup(record, 'ACEType')
+            ace_str = str(ace_type or '').upper()
+            if 'DENIED' in ace_str:
+                badge_text = 'DENY'
+                badge_color = Theme.DANGER
+                dot_color = Theme.DANGER
+            elif 'ALLOWED' in ace_str:
+                badge_text = 'ALLOW'
+                badge_color = Theme.SUCCESS
+                dot_color = Theme.SUCCESS
+            else:
+                badge_text = 'ACE'
+        else:
+            badge_text, dot_color = self._infer_object_type(record)
+
+        rule_width = min(terminal_columns(fallback=100), 100)
+        dot = style("●", dot_color)
+        styled_title = style(title, Theme.BOLD)
+        if badge_text:
+            styled_badge = style(badge_text, badge_color)
+            prefix = f"{dot} {styled_title}  {styled_badge}"
+            visible_len = 2 + len(title) + 2 + len(badge_text)
+        else:
+            prefix = f"{dot} {styled_title}"
+            visible_len = 2 + len(title)
+
+        remaining = rule_width - visible_len - 1
+        if remaining >= 3:
+            return f"{prefix} {style('─' * remaining, Theme.HAIRLINE)}"
+        return prefix
+
+    @staticmethod
+    def _style_token_list(text, token_classifier):
+        parts = text.split(", ")
+        styled_parts = []
+        changed = False
+        for part in parts:
+            color = token_classifier(part.strip())
+            if color:
+                styled_parts.append(style(part, color))
+                changed = True
+            else:
+                styled_parts.append(part)
+        return ", ".join(styled_parts) if changed else text
+
+    @classmethod
+    def _style_value(cls, key, text):
+        if not text or '\x1b[' in text:
+            return text
+
+        if text.startswith("... (truncated,"):
+            return style(text, Theme.MUTED, Theme.ITALIC)
+
+        if "," in text and is_dn(text):
+            return style(text, Theme.ACCENT)
+
+        rel_match = _RELATIVE_TIME_RE.match(text)
+        if rel_match:
+            return f"{rel_match.group(1)} {style(rel_match.group(2), Theme.MUTED)}"
+
+        key_cf = str(key).casefold()
+
+        if text == "Never" and any(
+            hint in key_cf for hint in ('logon', 'pwd', 'password', 'expires', 'time', 'date', 'last', 'created', 'changed')
+        ):
+            return style(text, Theme.MUTED)
+
+        if key_cf == 'acetype':
+            upper = text.upper()
+            if 'DENIED' in upper:
+                return style(text, Theme.DANGER)
+            if 'ALLOWED' in upper:
+                return style(text, Theme.SUCCESS)
+            return text
+
+        if key_cf in _FLAG_KEYS:
+            def classify_flag(tok):
+                if tok in _DANGER_FLAGS:
+                    return Theme.DANGER
+                if tok in _WARNING_FLAGS:
+                    return Theme.WARNING
+                if tok in _GOOD_FLAGS:
+                    return Theme.SUCCESS
+                return None
+            return cls._style_token_list(text, classify_flag)
+
+        if key_cf in _RIGHTS_KEYS:
+            def classify_right(tok):
+                low = tok.casefold()
+                if low in _DANGER_RIGHTS:
+                    return Theme.DANGER
+                if low in _WARNING_RIGHTS:
+                    return Theme.WARNING
+                return None
+            return cls._style_token_list(text, classify_right)
+
+        if key_cf == 'admincount' and text.strip() == '1':
+            return style(text, Theme.BOLD, Theme.WARNING)
+
+        if key_cf == 'vulnerabilities':
+            return style(text, Theme.DANGER)
+
+        if key_cf == 'parseerror' and text.strip().casefold() == 'true':
+            return style(text, Theme.DANGER)
+
+        if key_cf in _STATUS_KEYS:
+            low = text.strip().casefold()
+            if low in _STATUS_SUCCESS:
+                return style(text, Theme.SUCCESS)
+            if low in _STATUS_DANGER:
+                return style(text, Theme.DANGER)
+            if low in _STATUS_MUTED:
+                return style(text, Theme.MUTED)
+
+        return text
+
+    def _print_record_styled(self, record, plain_width, styled_width, keys, inline=False):
+        visible_rows = []
+        for key in keys:
+            item_list = self._items(record[key], inline)
+            if not self._visible(item_list):
+                continue
+            visible_rows.append((key, item_list))
+
+        if not visible_rows:
+            return False
+
+        visible_keys = [key for key, _ in visible_rows]
+        header = self._format_record_header(record, visible_keys, inline=inline)
+        indent = "  " if header else ""
+        if header:
+            self._emit(header, file_line=False)
+
+        prefix_len = len(indent) + styled_width + 2
+        wrap_limit = self._wrap_width(prefix_len)
+        colon = style(":", Theme.HAIRLINE)
+        guide = style("│", Theme.HAIRLINE)
+        item_prefix = f"{indent}{' ' * styled_width}{guide} "
+        wrap_prefix = f"{indent}{' ' * (styled_width + 2)}"
+
+        for key, item_list in visible_rows:
+            key_label = style(str(key).ljust(styled_width), Theme.KEY)
+            first_prefix = f"{indent}{key_label}{colon} "
+
+            screen_lines = []
+            for item_idx, item in enumerate(item_list):
+                colored_item = self._style_value(key, item)
+                if wrap_limit is None:
+                    normalized_item = colored_item.replace('\r\n', '\n').replace('\r', '\n')
+                    wrapped_item = normalized_item.splitlines() or [normalized_item]
+                else:
+                    wrapped_item = _wrap_ansi(colored_item, wrap_limit)
+                for line_idx, line in enumerate(wrapped_item):
+                    if item_idx == 0 and line_idx == 0:
+                        screen_lines.append(f"{first_prefix}{line}")
+                    elif line_idx == 0:
+                        screen_lines.append(f"{item_prefix}{line}")
+                    else:
+                        screen_lines.append(f"{wrap_prefix}{line}")
+
+            screen_block = "\n".join(screen_lines)
+            plain_lines = [line for item in item_list for line in self._wrap(item)]
+            file_block = f"{str(key).ljust(plain_width)}: " + f"\n{''.ljust(plain_width + 2)}".join(plain_lines)
+            self._emit(screen_block, file_line=file_block)
+
+        return True
+
+    def _print_record(self, record, width, keys, inline=False, styled_width=None):
+        if self._styled:
+            return self._print_record_styled(
+                record,
+                plain_width=width,
+                styled_width=styled_width if styled_width is not None else width,
+                keys=keys,
+                inline=inline,
+            )
         printed = False
         for key in keys:
             lines = self._lines(record[key], inline)
@@ -345,6 +875,7 @@ class FORMATTER:
 
     def _print_entries(self, entries, names=None):
         wanted = {str(name).casefold() for name in names} if names else None
+        styled_padding = min(self.config['padding'], 2)
         for entry in entries:
             entry = self._normalize_entry(entry)
             if isinstance(entry, str):
@@ -352,7 +883,9 @@ class FORMATTER:
                 continue
             records = self._records(entry)
             inline = self._is_acl(entry)
-            width = self._width(names or [key for record in records for key in record.keys()])
+            all_keys = names or [key for record in records for key in record.keys()]
+            width = self._width(all_keys)
+            styled_width = max((len(str(key)) for key in all_keys), default=0) + styled_padding
             for record in records:
                 keys = [key for key in record.keys() if not wanted or str(key).casefold() in wanted]
                 if wanted and len(names) == 1:
@@ -360,7 +893,7 @@ class FORMATTER:
                         for line in self._lines(record[key], inline):
                             if self._visible([line]):
                                 self._emit(line)
-                elif self._print_record(record, width, keys, inline):
+                elif self._print_record(record, width, keys, inline, styled_width=styled_width):
                     self._emit()
 
     def print(self, entries):

@@ -53,6 +53,7 @@ from powerview.utils.history import get_shell_history
 
 import ldap3
 import shlex
+import time
 
 def normalize_identity_value(value):
     if value is None:
@@ -123,6 +124,9 @@ def main():
         current_target_domain = None
 
         using_cache = False
+        last_status = True
+        last_duration = None
+        last_count = None
 
         def exit_one_shot_on_error():
             """Terminate a -q invocation that hit an early error.
@@ -131,19 +135,39 @@ def main():
             bare `continue` skips the exit at the bottom of the loop, so any
             early-error path would spin forever instead of returning.
             """
+            nonlocal last_status
+            last_status = False
             if args.query:
                 sys.exit(1)
 
         while True:
             command_sessions = ExitStack()
+            cmd_start = None
             try:
                 temp_powerview = None
                 if args.query:
                     cmd = args.query
                 else:
-                    cmd = input(get_prompt(powerview, current_target_domain, using_cache, args))
+                    cmd = input(
+                        get_prompt(
+                            powerview,
+                            current_target_domain,
+                            using_cache,
+                            args,
+                            last_status=last_status,
+                            last_duration=last_duration,
+                            last_count=last_count,
+                        )
+                    )
 
-                if cmd:
+                if not cmd or not cmd.strip():
+                    last_status = True
+                    last_duration = None
+                    last_count = None
+                else:
+                    last_status = True
+                    last_duration = None
+                    last_count = None
                     try:
                         cmd = shlex.split(cmd)
                     except ValueError as e:
@@ -178,6 +202,8 @@ def main():
                             continue
                         if args.json:
                             pv_args.json = True
+                        if pv_args.module.casefold() != 'clear':
+                            cmd_start = time.monotonic()
 
                         command_sessions.enter_context(session_lock(powerview))
                         if pv_args.server and pv_args.server.lower() != powerview.domain.lower():
@@ -313,7 +339,7 @@ def main():
                                 succeed = pv.clear_cache()
                                 using_cache = False
                             elif pv_args.module.casefold() == 'login-as':
-                                powerview.login_as(args=pv_args)
+                                succeed = powerview.login_as(args=pv_args)
                             elif pv_args.module.casefold() == 'get-namedpipes':
                                 entries = pv.get_namedpipes(
                                     pv_args,
@@ -641,6 +667,10 @@ def main():
                                             import traceback
                                             logging.debug(traceback.format_exc())
 
+                            if isinstance(entries, bool):
+                                succeed = entries
+                                entries = None
+
                             if succeed is False:
                                 exit_one_shot_on_error()
 
@@ -716,9 +746,13 @@ def main():
                                 if _json_command_failed:
                                     exit_one_shot_on_error()
 
-                            if isinstance(entries, list) and entries:
-                                first_entry = entries[0]
-                                using_cache = isinstance(first_entry, dict) and first_entry.get('from_cache', False)
+                            if isinstance(entries, list):
+                                last_count = FORMATTER.count_entries(entries, getattr(pv_args, 'select', None))
+                                if entries:
+                                    first_entry = entries[0]
+                                    using_cache = isinstance(first_entry, dict) and first_entry.get('from_cache', False)
+                                else:
+                                    using_cache = False
                             else:
                                 using_cache = False
                         except ldap3.core.exceptions.LDAPInvalidFilterError as e:
@@ -773,6 +807,8 @@ def main():
                     exit_one_shot_on_error()
 
             finally:
+                if cmd_start is not None:
+                    last_duration = time.monotonic() - cmd_start
                 command_sessions.close()
 
             if args.query:
