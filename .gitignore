@@ -17,6 +17,7 @@ win-libs
 ghidraScripts
 .pytest_cache/
 .ruff_cache/
+/tests/
 docs
 # Detection research and packet-capture evidence (PowerView vs. legitimate LDAP
 # auth). Already covered by the "docs" blanket above — stated explicitly so
