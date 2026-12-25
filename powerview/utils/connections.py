@@ -45,6 +45,7 @@ import random
 import ssl
 import threading
 from collections import OrderedDict
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from hmac import compare_digest
 import time
@@ -107,7 +108,7 @@ _SCHEMA_CACHE_LOCK = threading.RLock()
 
 def _first_info_value(info, attr):
 	for source in (getattr(info, 'other', None), getattr(info, 'raw', None)):
-		if isinstance(source, dict):
+		if isinstance(source, Mapping):
 			values = source.get(attr)
 			if values:
 				val = values[0] if isinstance(values, (list, tuple)) else values
@@ -1392,12 +1393,9 @@ class CONNECTION:
 	@staticmethod
 	def _server_domain_from_info(server):
 		try:
-			other = getattr(getattr(server, 'info', None), 'other', None)
-			contexts = other.get("defaultNamingContext") if isinstance(other, dict) else None
-			if isinstance(contexts, list) and contexts:
-				return dn2domain(contexts[0])
-			if isinstance(contexts, str) and contexts:
-				return dn2domain(contexts)
+			default_nc = _first_info_value(getattr(server, 'info', None), "defaultNamingContext")
+			if default_nc:
+				return dn2domain(default_nc)
 		except Exception:
 			pass
 		return None
@@ -1572,9 +1570,9 @@ class CONNECTION:
 			return self.domain.lower() if self.domain else None
 
 		attrs = getattr(info, 'other', None) or getattr(info, 'raw', None)
-		if not isinstance(attrs, dict):
+		if not isinstance(attrs, Mapping):
 			serialized = self.get_server_info()
-			attrs = serialized.get('raw', {}) if isinstance(serialized, dict) else {}
+			attrs = serialized.get('raw', {}) if isinstance(serialized, Mapping) else {}
 
 		def _first_str(key):
 			values = attrs.get(key)
