@@ -2975,6 +2975,16 @@ class CONNECTION:
 				logging.error(f"Failed to get SMB connection for host {host}: {str(e)}")
 				raise
 
+	@staticmethod
+	def _is_connection_refused(error):
+		if isinstance(error, ConnectionRefusedError):
+			return True
+		if isinstance(getattr(error, '__cause__', None), ConnectionRefusedError):
+			return True
+		if isinstance(getattr(error, '__context__', None), ConnectionRefusedError):
+			return True
+		return any(isinstance(arg, ConnectionRefusedError) for arg in getattr(error, 'args', ()))
+
 	def _create_smb_connection(self, host, username=None, password=None, nthash=None, lmhash=None, aesKey=None, domain=None, timeout=10, useCache=True, _use_kerberos=None, _explicit_creds=None):
 		"""
 		Create a new SMB connection with port 445 -> 139 fallback on connection refusal.
@@ -3002,8 +3012,9 @@ class CONNECTION:
 		for port in ports:
 			conn = None
 			try:
+				remote_name = ('*SMBSERVER' if is_ipaddress(host) else host.split('.')[0]) if port == 139 else host
 				logging.debug(f"[SMB] Attempting connection to {host} ({remote_host}):{port}")
-				conn = SMBConnection(host, remote_host, myName='localhost', sess_port=port, timeout=timeout)
+				conn = SMBConnection(remote_name, remote_host, myName='localhost', sess_port=port, timeout=timeout)
 
 				if useKerberos:
 					self._handle_kerberos_smb_auth(
@@ -3016,18 +3027,13 @@ class CONNECTION:
 				logging.debug(f"[SMB] Successfully connected to {host}:{port}")
 				return conn
 
-			except ConnectionRefusedError as e:
-				if conn:
-					try: conn.close()
-					except Exception: pass
-				if port == 445 and 139 in ports:
-					logging.debug(f"[SMB] Port 445 refused for {host}, trying 139: {str(e)}")
-					continue
-				raise
 			except OSError as e:
 				if conn:
 					try: conn.close()
 					except Exception: pass
+				if port == 445 and 139 in ports and self._is_connection_refused(e):
+					logging.debug(f"[SMB] Port 445 refused for {host}, trying 139: {str(e)}")
+					continue
 				logging.debug(f"[SMB] Connection failed to {host}:{port}: {str(e)}")
 				raise
 			except (SessionError, AssertionError) as e:
