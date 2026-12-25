@@ -26,10 +26,7 @@ import time
 from impacket.smbconnection import SMBConnection
 from impacket.examples.utils import parse_target
 
-from powerview.utils.constants import WINDOWS_VERSION_MAP, LCID_TO_LOCALE, KNOWN_HOSTNAME
-from powerview.lib.dns import (
-	STORED_ADDR
-)
+from powerview.utils.constants import WINDOWS_VERSION_MAP, LCID_TO_LOCALE
 
 def sanitize_component(component):
 	return re.sub(r'[<>:"/\\|?*]', '', component) if component else None
@@ -544,8 +541,6 @@ def clear_dns_cache():
 		_DNS_DC_CACHE.clear()
 		_DNS_PTR_CACHE.clear()
 		_DNS_RESOLVERS.clear()
-		STORED_ADDR.clear()
-		KNOWN_HOSTNAME.clear()
 
 def _dns_cache_get(cache, key):
 	now = time.monotonic()
@@ -748,8 +743,6 @@ def host2ip(hostname, nameserver=None, dns_timeout=10, dns_tcp=None, use_system_
 		elif type is list:
 			logging.debug(f"Multiple IPs found for {hostname}: {', '.join(addr)}")
 			_dns_cache_set(_DNS_A_CACHE, cache_key, list(addr), positive=True)
-			with _DNS_LOCK:
-				KNOWN_HOSTNAME[hostname] = addr[0]
 			return addr
 		else:
 			if no_prompt or not sys.stdin.isatty() or threading.current_thread() is not threading.main_thread():
@@ -776,9 +769,6 @@ def host2ip(hostname, nameserver=None, dns_timeout=10, dns_tcp=None, use_system_
 				addr = [ip] + [a for a in addr if a != ip]
 
 		_dns_cache_set(_DNS_A_CACHE, cache_key, list(addr), positive=True)
-		with _DNS_LOCK:
-			STORED_ADDR[hostname] = ip
-			KNOWN_HOSTNAME[hostname] = ip
 
 		logging.debug(f"Resolved {hostname} to {ip}")
 		return list(addr) if type is list else ip

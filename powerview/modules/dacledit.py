@@ -63,73 +63,7 @@ class RIGHTS_GUID(Enum):
     DS_Replication_Get_Changes_All = "1131f6ad-9c07-11d1-f79f-00c04fc2dcd2"
 
 
-# ACE flags enum
-# New ACE at the end of SACL for inheritance and access return system-audit
-# https://docs.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-addauditaccessobjectace
-class ACE_FLAGS(Enum):
-    CONTAINER_INHERIT_ACE = ldaptypes.ACE.CONTAINER_INHERIT_ACE
-    FAILED_ACCESS_ACE_FLAG = ldaptypes.ACE.FAILED_ACCESS_ACE_FLAG
-    INHERIT_ONLY_ACE = ldaptypes.ACE.INHERIT_ONLY_ACE
-    INHERITED_ACE = ldaptypes.ACE.INHERITED_ACE
-    NO_PROPAGATE_INHERIT_ACE = ldaptypes.ACE.NO_PROPAGATE_INHERIT_ACE
-    OBJECT_INHERIT_ACE = ldaptypes.ACE.OBJECT_INHERIT_ACE
-    SUCCESSFUL_ACCESS_ACE_FLAG = ldaptypes.ACE.SUCCESSFUL_ACCESS_ACE_FLAG
-
-# ACE flags enum
-# For an ACE, flags that indicate if the ObjectType and the InheritedObjecType are set with a GUID
-# Since these two flags are the same for Allowed and Denied access, the same class will be used from 'ldaptypes'
-# https://docs.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-access_allowed_object_ace
-class OBJECT_ACE_FLAGS(Enum):
-    ACE_OBJECT_TYPE_PRESENT = ldaptypes.ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT
-    ACE_INHERITED_OBJECT_TYPE_PRESENT = ldaptypes.ACCESS_ALLOWED_OBJECT_ACE.ACE_INHERITED_OBJECT_TYPE_PRESENT
-
-
-# Access Mask enum
-# Access mask permits to encode principal's rights to an object. This is the rights the principal behind the specified SID has
-# https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/7a53f60e-e730-4dfe-bbe9-b21b62eb790b
-# https://docs.microsoft.com/en-us/windows/win32/api/iads/ne-iads-ads_rights_enum?redirectedfrom=MSDN
-class ACCESS_MASK(Enum):
-    # Generic Rights
-    GenericRead = 0x80000000 # ADS_RIGHT_GENERIC_READ
-    GenericWrite = 0x40000000 # ADS_RIGHT_GENERIC_WRITE
-    GenericExecute = 0x20000000 # ADS_RIGHT_GENERIC_EXECUTE
-    GenericAll = 0x10000000 # ADS_RIGHT_GENERIC_ALL
-
-    # Maximum Allowed access type
-    MaximumAllowed = 0x02000000
-
-    # Access System Acl access type
-    AccessSystemSecurity = 0x01000000 # ADS_RIGHT_ACCESS_SYSTEM_SECURITY
-
-    # Standard access types
-    Synchronize = 0x00100000 # ADS_RIGHT_SYNCHRONIZE
-    WriteOwner = 0x00080000 # ADS_RIGHT_WRITE_OWNER
-    WriteDACL = 0x00040000 # ADS_RIGHT_WRITE_DAC
-    ReadControl = 0x00020000 # ADS_RIGHT_READ_CONTROL
-    Delete = 0x00010000 # ADS_RIGHT_DELETE
-
-    # Specific rights
-    AllExtendedRights = 0x00000100 # ADS_RIGHT_DS_CONTROL_ACCESS
-    ListObject = 0x00000080 # ADS_RIGHT_DS_LIST_OBJECT
-    DeleteTree = 0x00000040 # ADS_RIGHT_DS_DELETE_TREE
-    WriteProperties = 0x00000020 # ADS_RIGHT_DS_WRITE_PROP
-    ReadProperties = 0x00000010 # ADS_RIGHT_DS_READ_PROP
-    Self = 0x00000008 # ADS_RIGHT_DS_SELF
-    ListChildObjects = 0x00000004 # ADS_RIGHT_ACTRL_DS_LIST
-    DeleteChild = 0x00000002 # ADS_RIGHT_DS_DELETE_CHILD
-    CreateChild = 0x00000001 # ADS_RIGHT_DS_CREATE_CHILD
-
-
-# Simple permissions enum
-# Simple permissions are combinaisons of extended permissions
-# https://docs.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2003/cc783530(v=ws.10)?redirectedfrom=MSDN
-class SIMPLE_PERMISSIONS(Enum):
-    FullControl = 0xf01ff
-    Modify = 0x0301bf
-    ReadAndExecute = 0x0200a9
-    ReadAndWrite = 0x02019f
-    Read = 0x20094
-    Write = 0x200bc
+from powerview.utils.accesscontrol import ACE_FLAGS, OBJECT_ACE_FLAGS, ACCESS_MASK, SIMPLE_PERMISSIONS
 
 
 # Mask ObjectType field enum

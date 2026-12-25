@@ -55,10 +55,10 @@ class ConnectionPoolConcurrencyTests(unittest.TestCase):
     def test_connection_attempts_pruned_inline_when_cleanup_disabled(self):
         pool = ConnectionPool(cleanup_interval=0, keepalive_interval=0)
         self.addCleanup(pool.shutdown)
-        pool._max_attempt_entries = 4
-        for i in range(10):
-            pool._record_connection_attempt(f"d{i}.test", success=False)
-        self.assertLessEqual(len(pool._connection_attempts), 4)
+        pool._attempt_reset_time = 60
+        pool._connection_attempts["stale.test"] = (3, 0.0)
+        self.assertTrue(pool._can_attempt_connection("stale.test"))
+        self.assertNotIn("stale.test", pool._connection_attempts)
 
     def test_ldap_session_setter_updates_lock_owner_consistently(self):
         owner = CONNECTION.__new__(CONNECTION)

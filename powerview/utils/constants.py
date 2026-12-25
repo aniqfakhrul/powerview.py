@@ -642,9 +642,6 @@ class DMSA_DELEGATED_MSA_STATE(IntFlag):
 	COMPLETE_MIGRATION = 2
 	UNDO = 3
 
-# store known hostname
-KNOWN_HOSTNAME = {}
-
 # https://ldapwiki.com/wiki/Common%20Active%20Directory%20Bind%20Errors
 LDAP_ERROR_STATUS = {
 	"525": "LDAP_NO_SUCH_OBJECT",

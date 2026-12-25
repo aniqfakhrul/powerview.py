@@ -104,14 +104,6 @@ _LDAP_FORMATTERS = {
 
 _SCHEMA_CACHE = {}
 _SCHEMA_CACHE_LOCK = threading.RLock()
-_SCHEMA_DISK_TTL = 7 * 24 * 3600
-
-def _schema_cache_dir():
-	return os.path.join(os.path.expanduser("~"), ".powerview", "cache", "schema")
-
-def _schema_cache_path(cache_key):
-	digest = hashlib.sha256(f"{cache_key[0]}\x00{cache_key[1]}".encode("utf-8", errors="surrogatepass")).hexdigest()
-	return os.path.join(_schema_cache_dir(), f"{digest}.json")
 
 def _first_info_value(info, attr):
 	for source in (getattr(info, 'other', None), getattr(info, 'raw', None)):
@@ -155,79 +147,9 @@ def _format_dsa_info_with_schema(server, schema):
 		if raw_values is not None:
 			dsa_info.other[attribute] = format_attribute_values(schema, attribute, raw_values, formatter)
 
-def _get_cached_schema(cache_key, use_disk=True):
-	if not cache_key:
-		return None
-	with _SCHEMA_CACHE_LOCK:
-		cached = _SCHEMA_CACHE.get(cache_key)
-		if cached is not None:
-			return cached
-	if not use_disk:
-		return None
-	path = _schema_cache_path(cache_key)
-	try:
-		st = os.stat(path)
-		if (time.time() - st.st_mtime) > _SCHEMA_DISK_TTL:
-			return None
-		with open(path, 'r', encoding='utf-8') as f:
-			payload = f.read()
-		from ldap3.protocol.rfc4512 import SchemaInfo
-		from ldap3.protocol.formatters.standard import format_attribute_values
-		schema = SchemaInfo.from_json(payload)
-		if schema is None or (hasattr(schema, 'is_valid') and not schema.is_valid()):
-			return None
-		for attribute in getattr(schema, 'other', ()):
-			raw_values = schema.raw.get(attribute) if isinstance(getattr(schema, 'raw', None), dict) else None
-			if raw_values is not None:
-				schema.other[attribute] = format_attribute_values(schema, attribute, raw_values, _LDAP_FORMATTERS)
-		with _SCHEMA_CACHE_LOCK:
-			_SCHEMA_CACHE[cache_key] = schema
-		return schema
-	except Exception as e:
-		logging.debug(f"[SchemaCache] Ignoring disk schema cache for {cache_key}: {e}")
-		return None
-
-def _store_cached_schema(cache_key, schema, use_disk=True):
-	if not cache_key or schema is None:
-		return
-	with _SCHEMA_CACHE_LOCK:
-		_SCHEMA_CACHE[cache_key] = schema
-	if not use_disk or not hasattr(schema, 'to_json'):
-		return
-	cache_dir = _schema_cache_dir()
-	path = _schema_cache_path(cache_key)
-	tmp_path = None
-	try:
-		os.makedirs(cache_dir, exist_ok=True)
-		fd, tmp_path = tempfile.mkstemp(prefix='.schema-', suffix='.tmp', dir=cache_dir)
-		with os.fdopen(fd, 'w', encoding='utf-8') as f:
-			f.write(schema.to_json())
-		os.replace(tmp_path, path)
-		tmp_path = None
-	except OSError as e:
-		logging.debug(f"[SchemaCache] Failed writing disk schema cache {path}: {e}")
-	finally:
-		if tmp_path is not None:
-			try:
-				os.unlink(tmp_path)
-			except OSError:
-				pass
-
-def clear_schema_cache(include_disk=False):
+def clear_schema_cache():
 	with _SCHEMA_CACHE_LOCK:
 		_SCHEMA_CACHE.clear()
-	if include_disk:
-		cache_dir = _schema_cache_dir()
-		try:
-			if os.path.isdir(cache_dir):
-				for name in os.listdir(cache_dir):
-					if name.endswith('.json'):
-						try:
-							os.unlink(os.path.join(cache_dir, name))
-						except OSError:
-							pass
-		except OSError:
-			pass
 
 _gethostname_lock = threading.Lock()
 _original_gethostname = socket.gethostname
@@ -389,13 +311,12 @@ class ConnectionPool:
 
 		self._pool = OrderedDict()
 		self._pool_lock = threading.RLock()
-		self._inflight = {}
+		self._domain_locks = {}
 
 		self._connection_attempts = {}
 		self._attempts_lock = threading.Lock()
 		self._max_connection_attempts = 3
 		self._attempt_reset_time = 300
-		self._max_attempt_entries = 1024
 		
 		self._cleanup_thread = None
 		self._keepalive_thread = None
@@ -484,7 +405,7 @@ class ConnectionPool:
 		self.health_check()
 	
 	def _prune_connection_attempts_locked(self, current_time):
-		"""Prune expired and excess connection attempt entries (caller holds _attempts_lock)."""
+		"""Prune expired connection attempt entries (caller holds _attempts_lock)."""
 		expired = [
 			d for d, (_, last_attempt_time) in self._connection_attempts.items()
 			if (current_time - last_attempt_time) > self._attempt_reset_time
@@ -492,12 +413,6 @@ class ConnectionPool:
 		for d in expired:
 			del self._connection_attempts[d]
 			logging.debug(f"[ConnectionPool] {self._pool_type} reset connection attempts for domain: {d}")
-		max_entries = getattr(self, '_max_attempt_entries', 1024)
-		overflow = len(self._connection_attempts) - max_entries
-		if overflow > 0:
-			oldest = sorted(self._connection_attempts.items(), key=lambda kv: kv[1][1])
-			for d, _ in oldest[:overflow]:
-				del self._connection_attempts[d]
 
 	def _reset_connection_attempts(self):
 		"""Reset connection attempt counters for domains after timeout"""
@@ -530,7 +445,16 @@ class ConnectionPool:
 	
 	def get_connection(self, domain, connection_factory, *, verify_alive=True):
 		domain = domain.lower()
-		while True:
+		with self._pool_lock:
+			entry = self._pool.get(domain)
+			if entry and entry.is_healthy:
+				entry.mark_used()
+				self._pool.move_to_end(domain)
+				logging.debug(f"[ConnectionPool] {self._pool_type} Reusing connection for domain: {domain}")
+				return entry.connection
+			domain_lock = self._domain_locks.setdefault(domain, threading.Lock())
+
+		with domain_lock:
 			with self._pool_lock:
 				entry = self._pool.get(domain)
 				if entry and entry.is_healthy:
@@ -539,53 +463,26 @@ class ConnectionPool:
 					logging.debug(f"[ConnectionPool] {self._pool_type} Reusing connection for domain: {domain}")
 					return entry.connection
 
-				inflight = self._inflight.get(domain)
-				if inflight is None:
-					if not self._can_attempt_connection(domain):
-						raise ConnectionError(f"Too many recent failed connection attempts to domain {domain}")
-					inflight = {'event': threading.Event(), 'connection': None, 'error': None}
-					self._inflight[domain] = inflight
-					leader = True
-				else:
-					leader = False
-
-			if not leader:
-				inflight['event'].wait()
-				if inflight['error'] is not None:
-					raise inflight['error']
-				if inflight['connection'] is not None:
-					with self._pool_lock:
-						entry = self._pool.get(domain)
-						if entry and entry.is_healthy:
-							entry.mark_used()
-							self._pool.move_to_end(domain)
-							return entry.connection
-					return inflight['connection']
-				continue
+			if not self._can_attempt_connection(domain):
+				raise ConnectionError(f"Too many recent failed connection attempts to domain {domain}")
 
 			new_connection = None
-			discarded = []
 			try:
 				new_connection = connection_factory()
 				if verify_alive and not new_connection.is_connection_alive():
 					raise ConnectionError(f"Created connection for {domain} is not alive")
-			except BaseException as error:
+			except Exception as error:
 				if new_connection is not None:
 					try:
 						if hasattr(new_connection, 'close'):
 							new_connection.close()
 					except Exception:
 						pass
-				if isinstance(error, Exception):
-					self._record_connection_attempt(domain, success=False)
-					logging.warning(f"Failed to create connection for domain {domain}: {error}")
-				with self._pool_lock:
-					inflight['error'] = error
-					if self._inflight.get(domain) is inflight:
-						del self._inflight[domain]
-				inflight['event'].set()
+				self._record_connection_attempt(domain, success=False)
+				logging.warning(f"Failed to create connection for domain {domain}: {error}")
 				raise
 
+			discarded = []
 			with self._pool_lock:
 				existing = self._pool.get(domain)
 				if existing and existing.is_healthy:
@@ -606,10 +503,6 @@ class ConnectionPool:
 					self._pool[domain] = entry
 					selected = new_connection
 					logging.debug(f"[ConnectionPool] {self._pool_type} Added connection for domain: {domain}")
-				inflight['connection'] = selected
-				if self._inflight.get(domain) is inflight:
-					del self._inflight[domain]
-			inflight['event'].set()
 			for entry in discarded:
 				entry.close()
 			self._record_connection_attempt(domain, success=True)
@@ -1239,9 +1132,6 @@ class CONNECTION:
 		self.sign_and_seal_active = False
 		self.channel_binding_active = False
 		self._native_gssapi_supported = None
-		self._cached_server_info = None
-		self._cached_schema_info = None
-		self._cached_domain_info = None
 
 	def _is_fresh_session_ready(self):
 		session = getattr(self, '_ldap_session', None)
@@ -1610,13 +1500,14 @@ class CONNECTION:
 			return
 
 		cache_key = _schema_cache_key(info)
-		use_disk_cache = not getattr(getattr(self, 'args', None), 'no_cache', False)
-		cached = _get_cached_schema(cache_key, use_disk=use_disk_cache) if cache_key else None
-		if cached is not None:
-			server.attach_schema_info(cached)
-			_format_dsa_info_with_schema(server, cached)
-			logging.debug(f"[SchemaCache] Attached cached schema for {cache_key}")
-			return
+		if cache_key:
+			with _SCHEMA_CACHE_LOCK:
+				cached = _SCHEMA_CACHE.get(cache_key)
+			if cached is not None:
+				server.attach_schema_info(cached)
+				_format_dsa_info_with_schema(server, cached)
+				logging.debug(f"[SchemaCache] Attached cached schema for {cache_key}")
+				return
 
 		try:
 			server._get_schema_info(session)
@@ -1631,35 +1522,24 @@ class CONNECTION:
 			except Exception:
 				valid = True
 			if valid:
-				_store_cached_schema(cache_key, schema, use_disk=use_disk_cache)
+				with _SCHEMA_CACHE_LOCK:
+					_SCHEMA_CACHE[cache_key] = schema
 
 	def get_server_info(self, raw=False):
-		server = getattr(self, 'ldap_server', None)
-		info = getattr(server, 'info', None)
+		info = getattr(self.ldap_server, 'info', None)
 		if info is None:
 			return None
 		if raw:
 			return info
-		cached = getattr(self, '_cached_server_info', None)
-		if cached is not None and cached[0] is server and cached[1] is info:
-			return cached[2]
-		parsed = json.loads(info.to_json())
-		self._cached_server_info = (server, info, parsed)
-		return parsed
+		return json.loads(info.to_json())
 
 	def get_schema_info(self, raw=False):
-		server = getattr(self, 'ldap_server', None)
-		schema = getattr(server, 'schema', None)
+		schema = getattr(self.ldap_server, 'schema', None)
 		if schema is None:
 			return None
 		if raw:
 			return schema
-		cached = getattr(self, '_cached_schema_info', None)
-		if cached is not None and cached[0] is server and cached[1] is schema:
-			return cached[2]
-		parsed = json.loads(schema.to_json())
-		self._cached_schema_info = (server, schema, parsed)
-		return parsed
+		return json.loads(schema.to_json())
 
 	def set_domain(self, domain):
 		self.domain = domain.lower()
@@ -1675,14 +1555,9 @@ class CONNECTION:
 		return auth_domain
 
 	def get_domain(self):
-		server = getattr(self, 'ldap_server', None)
-		info = getattr(server, 'info', None)
+		info = self.get_server_info(raw=True)
 		if info is None:
 			return self.domain.lower() if self.domain else None
-
-		cached = getattr(self, '_cached_domain_info', None)
-		if cached is not None and cached[0] is server and cached[1] is info:
-			return cached[2]
 
 		attrs = getattr(info, 'other', None) or getattr(info, 'raw', None)
 		if not isinstance(attrs, dict):
@@ -1698,35 +1573,28 @@ class CONNECTION:
 				return val.decode('utf-8', errors='replace')
 			return str(val)
 
-		resolved = None
 		ldap_service_name = _first_str('ldapServiceName')
 		if ldap_service_name:
 			service_parts = ldap_service_name.split('@')
 			if len(service_parts) > 1:
 				domain = service_parts[1].lower()
 				if '.' in domain:
-					resolved = domain
+					return domain
 
-		if resolved is None:
-			default_naming_context = _first_str('defaultNamingContext')
-			if default_naming_context:
-				domain_parts = []
-				for part in default_naming_context.split(','):
-					if part.strip().upper().startswith('DC='):
-						domain_parts.append(part.strip()[3:])
-				if domain_parts:
-					resolved = '.'.join(domain_parts).lower()
+		default_naming_context = _first_str('defaultNamingContext')
+		if default_naming_context:
+			domain_parts = []
+			for part in default_naming_context.split(','):
+				if part.strip().upper().startswith('DC='):
+					domain_parts.append(part.strip()[3:])
+			if domain_parts:
+				return '.'.join(domain_parts).lower()
 
-		if resolved is None:
-			dns_hostname = _first_str('dnsHostName')
-			if dns_hostname:
-				hostname_parts = dns_hostname.split('.')
-				if len(hostname_parts) > 1:
-					resolved = '.'.join(hostname_parts[1:]).lower()
-
-		if resolved is not None:
-			self._cached_domain_info = (server, info, resolved)
-			return resolved
+		dns_hostname = _first_str('dnsHostName')
+		if dns_hostname:
+			hostname_parts = dns_hostname.split('.')
+			if len(hostname_parts) > 1:
+				return '.'.join(hostname_parts[1:]).lower()
 
 		return self.domain.lower() if self.domain else None
 

@@ -40,63 +40,13 @@ def _fast_clone(value):
 
 
 def _estimate_size(value):
-    """Fast approximate byte-size estimator avoiding recursive seen-set graph walks."""
-    t = type(value)
-    if t is str:
-        return 49 + len(value)
-    if t is bytes:
-        return 33 + len(value)
-    if t is int or t is float or t is bool or value is None:
-        return 28
-    if t is list or t is tuple:
-        n = len(value)
-        total = 56 + 8 * n
-        if n <= 64:
-            for item in value:
-                it = type(item)
-                if it is str:
-                    total += 49 + len(item)
-                elif it is bytes:
-                    total += 33 + len(item)
-                elif it is int or it is float or it is bool or item is None:
-                    total += 28
-                else:
-                    total += _estimate_size(item)
-        else:
-            step = n / 32.0
-            sample_total = 0
-            for i in range(32):
-                sample_total += _estimate_size(value[int(i * step)])
-            total += int(sample_total * (n / 32.0))
-        return total
-    if t is dict or isinstance(value, Mapping):
-        total = 232
-        for k, v in value.items():
-            total += (49 + len(k)) if type(k) is str else 48
-            vt = type(v)
-            if vt is str:
-                total += 49 + len(v)
-            elif vt is bytes:
-                total += 33 + len(v)
-            elif vt is int or vt is float or vt is bool or v is None:
-                total += 28
-            elif vt is list:
-                total += 56 + 8 * len(v)
-                for elem in v:
-                    et = type(elem)
-                    if et is str:
-                        total += 49 + len(elem)
-                    elif et is bytes:
-                        total += 33 + len(elem)
-                    elif et is int or et is float or et is bool or elem is None:
-                        total += 28
-                    else:
-                        total += _estimate_size(elem)
-            else:
-                total += _estimate_size(v)
-        return total
-    if t is set or t is frozenset:
-        return 216 + 32 * len(value)
+    """Approximate byte size without seen-set graph walking overhead."""
+    if isinstance(value, (str, bytes)):
+        return sys.getsizeof(value)
+    if isinstance(value, Mapping):
+        return sys.getsizeof(value) + sum(_estimate_size(k) + _estimate_size(v) for k, v in value.items())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return sys.getsizeof(value) + sum(_estimate_size(item) for item in value)
     return sys.getsizeof(value)
 
 

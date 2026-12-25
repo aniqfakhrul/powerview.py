@@ -6,7 +6,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from dateutil.relativedelta import relativedelta
 from ldap3.utils.ciDict import CaseInsensitiveDict
 
 from powerview.lib.adws import ACCOUNT_MANAGEMENT, ENUMERATION, RESOURCE, RESOURCE_FACTORY
@@ -29,23 +28,22 @@ def _encode_sid(sid_str):
 
 
 class TimestampOptimizationTests(unittest.TestCase):
-    def test_ymd_diff_matches_relativedelta_across_edge_cases(self):
+    def test_ymd_diff_handles_calendar_edge_cases(self):
         utc = datetime.timezone.utc
-        pairs = [
-            (datetime.datetime(2020, 1, 31, 12, 0, 0, tzinfo=utc), datetime.datetime(2020, 2, 29, 12, 0, 0, tzinfo=utc)),
-            (datetime.datetime(2021, 1, 31, 12, 0, 0, tzinfo=utc), datetime.datetime(2021, 2, 28, 12, 0, 0, tzinfo=utc)),
-            (datetime.datetime(2021, 1, 31, 12, 0, 0, tzinfo=utc), datetime.datetime(2021, 3, 1, 12, 0, 0, tzinfo=utc)),
-            (datetime.datetime(2020, 2, 29, 23, 59, 59, tzinfo=utc), datetime.datetime(2021, 3, 1, 0, 0, 0, tzinfo=utc)),
-            (datetime.datetime(2019, 12, 31, 15, 30, 0, tzinfo=utc), datetime.datetime(2026, 12, 20, 10, 0, 0, tzinfo=utc)),
-            (datetime.datetime(2026, 5, 10, 14, 0, 0, tzinfo=utc), datetime.datetime(2026, 5, 11, 13, 59, 59, tzinfo=utc)),
-            (datetime.datetime(2026, 5, 10, 14, 0, 0, tzinfo=utc), datetime.datetime(2026, 5, 11, 14, 0, 0, tzinfo=utc)),
-            (datetime.datetime(2024, 3, 31, 8, 0, 0, tzinfo=utc), datetime.datetime(2024, 5, 1, 7, 59, 0, tzinfo=utc)),
-            (datetime.datetime(2026, 1, 1, 0, 0, 0, tzinfo=utc), datetime.datetime(2026, 1, 1, 0, 0, 0, tzinfo=utc)),
+        cases = [
+            (datetime.datetime(2020, 1, 31, 12, 0, 0, tzinfo=utc), datetime.datetime(2020, 2, 29, 12, 0, 0, tzinfo=utc), (0, 1, 0)),
+            (datetime.datetime(2021, 1, 31, 12, 0, 0, tzinfo=utc), datetime.datetime(2021, 2, 28, 12, 0, 0, tzinfo=utc), (0, 1, 0)),
+            (datetime.datetime(2021, 1, 31, 12, 0, 0, tzinfo=utc), datetime.datetime(2021, 3, 1, 12, 0, 0, tzinfo=utc), (0, 1, 1)),
+            (datetime.datetime(2020, 2, 29, 23, 59, 59, tzinfo=utc), datetime.datetime(2021, 3, 1, 0, 0, 0, tzinfo=utc), (1, 0, 0)),
+            (datetime.datetime(2019, 12, 31, 15, 30, 0, tzinfo=utc), datetime.datetime(2026, 12, 20, 10, 0, 0, tzinfo=utc), (6, 11, 19)),
+            (datetime.datetime(2026, 5, 10, 14, 0, 0, tzinfo=utc), datetime.datetime(2026, 5, 11, 13, 59, 59, tzinfo=utc), (0, 0, 0)),
+            (datetime.datetime(2026, 5, 10, 14, 0, 0, tzinfo=utc), datetime.datetime(2026, 5, 11, 14, 0, 0, tzinfo=utc), (0, 0, 1)),
+            (datetime.datetime(2024, 3, 31, 8, 0, 0, tzinfo=utc), datetime.datetime(2024, 5, 1, 7, 59, 0, tzinfo=utc), (0, 1, 0)),
+            (datetime.datetime(2026, 1, 1, 0, 0, 0, tzinfo=utc), datetime.datetime(2026, 1, 1, 0, 0, 0, tzinfo=utc), (0, 0, 0)),
         ]
-        for start, end in pairs:
+        for start, end, expected in cases:
             with self.subTest(start=start, end=end):
-                rd = relativedelta(end, start)
-                self.assertEqual(_ymd_diff(start, end), (rd.years, rd.months, rd.days))
+                self.assertEqual(_ymd_diff(start, end), expected)
 
     def test_resolve_generalized_time_formats_and_invalid_values(self):
         res1 = LDAP.resolve_generalized_time("20200115123456.0Z")

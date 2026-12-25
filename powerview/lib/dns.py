@@ -4,8 +4,6 @@ from struct import unpack
 import dns.resolver
 import datetime
 
-STORED_ADDR = {}
-
 # https://github.com/dirkjanm/krbrelayx/blob/master/dnstool.py
 RECORD_TYPE_MAPPING = {
     0: 'ZERO',
