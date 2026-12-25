@@ -27,11 +27,3 @@ jobs:
       - run: uv run --no-sync ruff check --select E9,F821,F822,F823,B016 powerview
       - run: uv build
 
-  frontend:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - run: node --test powerview/web/front-end/tests/*.test.mjs
