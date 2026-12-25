@@ -88,7 +88,7 @@ class KeepaliveRecoveryTests(unittest.TestCase):
             search_base='',
             search_filter='(objectClass=*)',
             search_scope=ldap3.BASE,
-            attributes=['currentTime'],
+            attributes=[ldap3.NO_ATTRIBUTES],
         )
 
     def test_dead_child_is_still_closed(self):

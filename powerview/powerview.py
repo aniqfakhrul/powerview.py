@@ -581,8 +581,11 @@ class PowerView:
 		# would find a different user with the same sAMAccountName (e.g. both
 		# domains have an "Administrator") and produce false results.
 		if "\\" in self.whoami:
-			user_netbios = self.whoami.split('\\')[0].upper()
-			if user_netbios != self.flatName.upper():
+			user_domain = self.whoami.split('\\')[0].upper()
+			local_domains = {self.flatName.upper()}
+			if getattr(self, 'domain', None):
+				local_domains.add(self.domain.upper())
+			if user_domain not in local_domains:
 				logging.debug(f"Skipping admin check for cross-trust user {self.whoami}")
 				return False
 

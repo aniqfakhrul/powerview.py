@@ -1096,7 +1096,19 @@ class CONNECTION:
 		else:
 			self.ldap_address = args.ldap_address
 
-		self.dc_ip = args.dc_ip if args.dc_ip else self.ldap_address
+		if args.dc_ip:
+			self.dc_ip = args.dc_ip
+		elif self.use_kerberos and is_valid_fqdn(self.ldap_address) and self.nameserver:
+			resolved_kdc = host2ip(
+				self.ldap_address,
+				nameserver=self.nameserver,
+				dns_timeout=5,
+				use_system_ns=self.use_system_ns,
+				no_prompt=True,
+			)
+			self.dc_ip = resolved_kdc if resolved_kdc and is_ipaddress(resolved_kdc) else self.ldap_address
+		else:
+			self.dc_ip = self.ldap_address
 		self.kdcHost = self.dc_ip
 		self.targetDomain = None
 
@@ -2275,6 +2287,19 @@ class CONNECTION:
 		if not service_domain:
 			service_domain = domain
 
+		if (not kdcHost or not is_ipaddress(kdcHost)) and getattr(self, 'nameserver', None):
+			lookup_host = kdcHost or target
+			if lookup_host and not is_ipaddress(lookup_host):
+				resolved_kdc = host2ip(
+					lookup_host,
+					nameserver=self.nameserver,
+					dns_timeout=5,
+					use_system_ns=getattr(self, 'use_system_ns', False),
+					no_prompt=True,
+				)
+				if resolved_kdc and is_ipaddress(resolved_kdc):
+					kdcHost = resolved_kdc
+
 		lmhash = lmhash or ''
 		nthash = nthash or ''
 
@@ -3444,7 +3469,7 @@ class CONNECTION:
 			if isinstance(session, ldap3.Connection):
 				if not getattr(session, 'bound', False) or getattr(session, 'closed', False):
 					return False
-				logging.debug("[Connection] Sending RootDSE currentTime keep-alive probe")
+				logging.debug("[Connection] Sending RootDSE keep-alive probe")
 				sock = getattr(session, 'socket', None)
 				old_timeout = None
 				timeout_changed = False
@@ -3461,7 +3486,7 @@ class CONNECTION:
 						search_base='',
 						search_filter='(objectClass=*)',
 						search_scope=ldap3.BASE,
-						attributes=['currentTime']
+						attributes=[ldap3.NO_ATTRIBUTES]
 					))
 				finally:
 					if timeout_changed and getattr(session, 'socket', None) is sock:

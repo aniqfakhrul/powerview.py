@@ -45,3 +45,14 @@ class KerberosAddressTests(unittest.TestCase):
             connection.connect()
             sock.return_value.connect.assert_called_once_with(('192.0.2.1', 9389))
             self.assertEqual(nns.call_args.kwargs['fqdn'], 'dc.example.test')
+
+    def test_fqdn_target_with_nameserver_resolves_kdc_ip(self):
+        with patch('sys.argv', ['powerview', 'example.test/alice:secret@dc01.example.test', '-k', '-ns', '192.0.2.1', '-q', 'Get-Domain']):
+            args = arg_parse()
+        with patch('powerview.utils.connections.host2ip', return_value='192.0.2.1') as lookup:
+            connection = CONNECTION(args)
+        self.addCleanup(connection.close)
+        lookup.assert_called_once()
+        self.assertEqual(connection.ldap_address, 'dc01.example.test')
+        self.assertEqual(connection.dc_ip, '192.0.2.1')
+        self.assertEqual(connection.kdcHost, '192.0.2.1')

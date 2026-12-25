@@ -105,6 +105,16 @@ class DNSResolverTests(unittest.TestCase):
                 ))
         self.assertEqual(results, ['10.0.0.9'] * 40)
 
+    def test_explicit_nameserver_is_honored_without_use_system_ns_flag(self):
+        fake_resolver = MagicMock()
+        fake_resolver.resolve.return_value = [SimpleNamespace(address='10.0.0.42')]
+        with patch.object(helpers.resolver, 'Resolver', return_value=fake_resolver) as resolver_cls, \
+                patch.object(helpers, 'is_proxychains', return_value=False):
+            ip = helpers.host2ip('dc01.example.test', nameserver='10.0.0.1')
+        self.assertEqual(ip, '10.0.0.42')
+        resolver_cls.assert_called_once_with(configure=False)
+        self.assertEqual(fake_resolver.nameservers, ['10.0.0.1'])
+
 
 if __name__ == '__main__':
     unittest.main()

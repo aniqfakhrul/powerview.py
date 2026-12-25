@@ -107,7 +107,7 @@ class ConnectionPoolConcurrencyTests(unittest.TestCase):
             search_base="",
             search_filter="(objectClass=*)",
             search_scope=ldap3.BASE,
-            attributes=["currentTime"],
+            attributes=[ldap3.NO_ATTRIBUTES],
         )
         self.assertEqual([c.args for c in fake_sock.settimeout.call_args_list], [(5,), (30,)])
 
@@ -253,6 +253,21 @@ class LoginAsAndWebApiTests(unittest.TestCase):
         self.assertEqual(body["status"], "success")
         self.assertEqual(body["connection_info"]["status"], "OK")
         conn.is_connection_alive.assert_called_once()
+
+    def test_check_admin_status_accepts_fqdn_whoami_prefix(self):
+        pv = PowerView.__new__(PowerView)
+        pv.whoami = "example.test\\Administrator"
+        pv.flatName = "EXAMPLE"
+        pv.domain = "example.test"
+        pv.root_dn = "DC=example,DC=test"
+        paged = MagicMock(side_effect=[
+            [{"attributes": {"distinguishedName": "CN=Administrator,CN=Users,DC=example,DC=test", "adminCount": 1}}],
+            [{"attributes": {"tokenGroups": ["S-1-5-21-1-2-3-512"]}}],
+        ])
+        pv._ldap_session = SimpleNamespace(extend=SimpleNamespace(standard=SimpleNamespace(paged_search=paged)))
+        pv.conn = SimpleNamespace(ldap_session=pv._ldap_session, ldap_server=None)
+        self.assertTrue(pv._check_admin_status())
+        self.assertTrue(pv.is_domainadmin)
 
 
 if __name__ == "__main__":
