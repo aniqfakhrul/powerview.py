@@ -6692,6 +6692,7 @@ class PowerView:
 			return
 
 		no_cache = args.no_cache if hasattr(args, 'no_cache') and args.no_cache else no_cache
+		explicit_alt_creds = any(v is not None for v in (username, password, lmhash, nthash))
 		max_threads = 20
 		def resolve_host(entry):
 			try:
@@ -6699,7 +6700,7 @@ class PowerView:
 					return {'address': entry, 'hostname': entry}
 				if not is_valid_fqdn(entry):
 					entry = f"{entry}.{self.domain}"
-				if no_resolve or self.use_kerberos:
+				if no_resolve or (self.use_kerberos and not explicit_alt_creds):
 					logging.debug(f"[Find-LocalAdminAccess] Skipping IP resolution for {entry}")
 					ip = entry
 				else:
@@ -6725,11 +6726,7 @@ class PowerView:
 				if dnshostname:
 					candidate_hosts.append(dnshostname)
 		results = []
-		current_username = username or self.conn.username
-		current_password = password or self.conn.password
-		current_domain = domain or self.conn.get_domain()
-		current_lmhash = lmhash or self.conn.lmhash
-		current_nthash = nthash or self.conn.nthash
+		display_username = username or self.conn.username
 		def check_admin(raw_host):
 			try:
 				ent = resolve_host(raw_host)
@@ -6738,11 +6735,11 @@ class PowerView:
 
 				smbconn = self.conn.init_smb_session(
 					ent['address'] if is_ipaddress(ent['address']) else ent['hostname'],
-					username=current_username,
-					password=current_password,
-					domain=current_domain,
-					lmhash=current_lmhash,
-					nthash=current_nthash,
+					username=username,
+					password=password,
+					domain=domain,
+					lmhash=lmhash,
+					nthash=nthash,
 					show_exceptions=False
 				)
 
@@ -6755,7 +6752,7 @@ class PowerView:
 					'attributes': {
 						'Address': ent['address'],
 						'Hostname': ent['hostname'],
-						'Username': current_username,
+						'Username': display_username,
 					}
 				}
 			except Exception as e:
