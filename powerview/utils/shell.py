@@ -31,13 +31,7 @@ def get_prompt(powerview, current_target_domain=None, using_cache=False, args=No
     nameserver = _safe(lambda: powerview.conn.get_nameserver(), None)
     obfuscate = _safe(lambda: powerview.conn.obfuscation is not None, False)
 
-    is_admin = False
-    if args and not getattr(args, 'no_admin_check', False):
-        is_admin = _safe(lambda: powerview.get_admin_status(), False)
-
     cur_user = getattr(powerview, 'whoami', '')
-    if is_admin:
-        cur_user = f"{_rl(bcolors.WARNING)}{cur_user}{_rl(bcolors.ENDC)}"
 
     mcp_running = False
     web_running = False

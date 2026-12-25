@@ -148,10 +148,6 @@ class PowerView:
 		self.use_kerberos = self.conn.use_kerberos or args.use_kerberos
 		self.target_server = target_server
 
-		self.is_admin = False
-		if not target_domain and not args.no_admin_check:
-			self.is_admin = self._check_admin_status()
-
 		self.domain_instances = {}
 		self._unreachable_domains = {}
 		self._parent_powerview = None  # Set by get_domain_powerview() for cross-domain instances
@@ -383,9 +379,6 @@ class PowerView:
 		)
 		return entries[0]['attributes']['objectSid']
 
-	def get_admin_status(self):
-		return self.is_admin
-
 	def get_server_dns(self):
 		return self.dc_dnshostname
 
@@ -571,78 +564,6 @@ class PowerView:
 			result = method(**method_args)
 
 		return result
-
-	def _check_admin_status(self):
-		self.is_domainadmin = False
-		self.is_admincount = False
-		username = self.whoami.split('\\')[1] if "\\" in self.whoami else self.whoami
-
-		# Skip admin check for cross-trust users — searching the local domain
-		# would find a different user with the same sAMAccountName (e.g. both
-		# domains have an "Administrator") and produce false results.
-		if "\\" in self.whoami:
-			user_domain = self.whoami.split('\\')[0].upper()
-			local_domains = {self.flatName.upper()}
-			if getattr(self, 'domain', None):
-				local_domains.add(self.domain.upper())
-			if user_domain not in local_domains:
-				logging.debug(f"Skipping admin check for cross-trust user {self.whoami}")
-				return False
-
-		try:
-			user_entry = self.ldap_session.extend.standard.paged_search(search_base=self.root_dn, search_filter=f"(&(sAMAccountName={username})(|(objectClass=user)(objectClass=computer)))", attributes=["distinguishedName", "adminCount"], generator=True, no_vuln_check=True)
-			if len(user_entry) == 0:
-				return False
-			attrs = user_entry[0].get("attributes", {})
-			user_dn = attrs.get("distinguishedName")
-			if not user_dn:
-				return False
-			sids = []
-			for attr in ("tokenGroups", "tokenGroupsGlobalAndUniversal", "tokenGroupsNoGCAcceptable"):
-				try:
-					entries = self.ldap_session.extend.standard.paged_search(user_dn, "(1.2.840.113556.1.4.2=*)", attributes=[attr], search_scope=ldap3.BASE, no_vuln_check=True)
-					if not entries:
-						continue
-					values = entries[0].get("attributes", {}).get(attr)
-					if not values:
-						continue
-					if isinstance(values, list):
-						for v in values:
-							if isinstance(v, str):
-								sids.append(v)
-							else:
-								sids.append(LDAP.bin_to_sid(bytes(v)))
-					else:
-						if isinstance(values, str):
-							sids.append(values)
-						else:
-							sids.append(LDAP.bin_to_sid(bytes(values)))
-					if sids:
-						break
-				except Exception:
-					continue
-			for sid in sids:
-				if sid.endswith("-512") or sid.endswith("-518") or sid.endswith("-519") or sid == "S-1-5-32-544":
-					self.is_domainadmin = True
-					break
-			if self.is_domainadmin:
-				logging.info(f"User {username} is a Domain Admin")
-			else:
-				raw_admin_count = attrs.get("adminCount", 0)
-				if isinstance(raw_admin_count, list):
-					raw_admin_count = raw_admin_count[0] if raw_admin_count else 0
-				try:
-					self.is_admincount = int(raw_admin_count or 0) != 0
-				except (TypeError, ValueError):
-					self.is_admincount = False
-				if self.is_admincount:
-					logging.info(f"User {username} has adminCount attribute set to 1. Might be admin somewhere somehow :)")
-		except Exception:
-			if self.args.stack_trace:
-				raise
-			else:
-				logging.debug("Failed to check user admin status")
-		return self.is_domainadmin or self.is_admincount
 
 	def clear_cache(self) -> bool:
 		logging.info("[Clear-Cache] Clearing cache")
@@ -8893,10 +8814,6 @@ class PowerView:
 			self.use_kerberos = self.conn.use_kerberos
 			_ = self.ldap_session
 			self.whoami = self.conn.who_am_i()
-			if getattr(self.args, 'no_admin_check', False):
-				self.is_admin = False
-			else:
-				self.is_admin = self._check_admin_status()
 			logging.info(f"[Login-As] Successfully logged in as {self.whoami}")
 			return True
 		except Exception as e:

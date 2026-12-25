@@ -204,21 +204,17 @@ class LoginAsAndWebApiTests(unittest.TestCase):
         pv.conn = conn
         pv._ldap_session = session
         pv.ldap_server = conn.ldap_server
-        pv.args = Namespace(stack_trace=False, no_admin_check=False)
+        pv.args = Namespace(stack_trace=False)
         pv.domain_instances = {"child.example.test": object()}
         pv._unreachable_domains = {"dead.example.test": 999999999.0}
         pv.username = "alice"
         pv.use_kerberos = True
-        pv.is_admin = True
-        pv._check_admin_status = MagicMock(return_value=False)
 
         self.assertTrue(pv.login_as(username="bob", password="new", domain="example.test"))
         self.assertEqual(pv.domain_instances, {})
         self.assertEqual(pv._unreachable_domains, {})
         self.assertEqual((pv.username, pv.password, pv.use_kerberos, pv.auth_aes_key), ("bob", "new", False, None))
         self.assertEqual(pv.whoami, "EXAMPLE\\bob")
-        self.assertFalse(pv.is_admin)
-        pv._check_admin_status.assert_called_once()
 
     def test_web_api_ldap_close_and_login_as_routes(self):
         conn = CONNECTION.__new__(CONNECTION)
@@ -236,7 +232,6 @@ class LoginAsAndWebApiTests(unittest.TestCase):
             conn=conn,
             domain="example.test",
             flatName="EXAMPLE",
-            is_admin=False,
             login_as=MagicMock(return_value=True),
             args=Namespace(web_auth=None, username="alice", ldap_address="dc.example.test", stack_trace=False),
         )
@@ -253,21 +248,6 @@ class LoginAsAndWebApiTests(unittest.TestCase):
         self.assertEqual(body["status"], "success")
         self.assertEqual(body["connection_info"]["status"], "OK")
         conn.is_connection_alive.assert_called_once()
-
-    def test_check_admin_status_accepts_fqdn_whoami_prefix(self):
-        pv = PowerView.__new__(PowerView)
-        pv.whoami = "example.test\\Administrator"
-        pv.flatName = "EXAMPLE"
-        pv.domain = "example.test"
-        pv.root_dn = "DC=example,DC=test"
-        paged = MagicMock(side_effect=[
-            [{"attributes": {"distinguishedName": "CN=Administrator,CN=Users,DC=example,DC=test", "adminCount": 1}}],
-            [{"attributes": {"tokenGroups": ["S-1-5-21-1-2-3-512"]}}],
-        ])
-        pv._ldap_session = SimpleNamespace(extend=SimpleNamespace(standard=SimpleNamespace(paged_search=paged)))
-        pv.conn = SimpleNamespace(ldap_session=pv._ldap_session, ldap_server=None)
-        self.assertTrue(pv._check_admin_status())
-        self.assertTrue(pv.is_domainadmin)
 
 
 if __name__ == "__main__":

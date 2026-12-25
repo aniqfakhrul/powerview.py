@@ -275,7 +275,7 @@ class SessionLockTests(unittest.TestCase):
         conn.who_am_i = MagicMock(side_effect=KeyboardInterrupt())
         session_lock(conn).interrupted = True
         for _ in range(3):
-            self.assertIn('EXAMPLE\\tester', get_prompt(pv, args=Namespace(no_admin_check=True)))
+            self.assertIn('EXAMPLE\\tester', get_prompt(pv, args=Namespace()))
         conn.who_am_i.assert_not_called()
 
     def test_fresh_reset_closes_ldap_transport_without_unbind(self):

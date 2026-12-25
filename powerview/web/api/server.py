@@ -1293,7 +1293,6 @@ class APIServer:
 					connection_info = {
 						'domain': self.powerview.domain,
 						'username': self.powerview.conn.get_username(),
-						'is_admin': self.powerview.is_admin,
 						'status': 'OK' if self.powerview.conn.is_connection_alive() else 'KO',
 						'protocol': self.powerview.conn.get_proto(),
 						'ldap_address': self.powerview.conn.get_ldap_address(),
