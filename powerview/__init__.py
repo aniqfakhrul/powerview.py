@@ -777,6 +777,9 @@ def main():
                             current_target_domain = None
             except KeyboardInterrupt as error:
                 print(file=sys.stderr)
+                if cmd_start is None:
+                    last_duration = None
+                    last_count = None
                 recover_interrupted_session(error)
                 exit_one_shot_on_error()
             except EOFError:

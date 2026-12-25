@@ -20,7 +20,7 @@ import csv
 from collections.abc import Mapping
 
 _RELATIVE_TIME_RE = re.compile(
-    r'^(.+?)\s(\((?:today|in [^)]+|[^)]+ ago)\))$'
+    r'^(.+?)\s(\((?:today|in [^()]+|[^()]+ ago)\))$'
 )
 
 _TITLE_KEYS = (
@@ -744,9 +744,10 @@ class FORMATTER:
         if "," in text and is_dn(text):
             return style(text, Theme.ACCENT)
 
-        rel_match = _RELATIVE_TIME_RE.match(text)
-        if rel_match:
-            return f"{rel_match.group(1)} {style(rel_match.group(2), Theme.MUTED)}"
+        if text.endswith(")") and len(text) <= 128:
+            rel_match = _RELATIVE_TIME_RE.match(text)
+            if rel_match:
+                return f"{rel_match.group(1)} {style(rel_match.group(2), Theme.MUTED)}"
 
         key_cf = str(key).casefold()
 
@@ -849,8 +850,10 @@ class FORMATTER:
                         screen_lines.append(f"{wrap_prefix}{line}")
 
             screen_block = "\n".join(screen_lines)
-            plain_lines = [line for item in item_list for line in self._wrap(item)]
-            file_block = f"{str(key).ljust(plain_width)}: " + f"\n{''.ljust(plain_width + 2)}".join(plain_lines)
+            file_block = None
+            if getattr(self.args, "outfile", None):
+                plain_lines = self._lines(record[key], inline)
+                file_block = f"{str(key).ljust(plain_width)}: " + f"\n{''.ljust(plain_width + 2)}".join(plain_lines)
             self._emit(screen_block, file_line=file_block)
 
         return True
