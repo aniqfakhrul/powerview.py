@@ -23,6 +23,7 @@ import random
 import socket
 import time
 
+from impacket.smbconnection import SMBConnection
 from impacket.examples.utils import parse_target
 
 from powerview.utils.constants import WINDOWS_VERSION_MAP, LCID_TO_LOCALE, KNOWN_HOSTNAME
@@ -650,7 +651,6 @@ def get_principal_dc_address(domain, nameserver=None, dns_tcp=None, use_system_n
 	return answer
 
 def get_machine_name(domain, args=None, timeout=10):
-	from impacket.smbconnection import SMBConnection
 	if args and args.ldap_address is not None and args.dc_ip is not None:
 		s = SMBConnection(args.ldap_address, args.dc_ip, myName='localhost', timeout=timeout)
 	else:

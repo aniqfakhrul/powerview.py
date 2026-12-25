@@ -4,6 +4,7 @@ from ldap3.protocol.formatters.formatters import format_sid
 from impacket.ldap.ldaptypes import SR_SECURITY_DESCRIPTOR
 from impacket.uuid import bin_to_string
 
+from powerview.modules.msa import MSA
 from powerview.utils.constants import (
 	UAC_DICT,
 	LDAP_ERROR_STATUS,
@@ -312,12 +313,10 @@ class LDAP:
 
 	@staticmethod
 	def formatGMSApass(managedPassword):
-		from powerview.modules.msa import MSA
 		return MSA.decrypt(managedPassword)
 
 	@staticmethod
 	def parseMSAMembership(secDesc):
-		from powerview.modules.msa import MSA
 		return MSA.read_acl(secDesc)
 
 	@staticmethod

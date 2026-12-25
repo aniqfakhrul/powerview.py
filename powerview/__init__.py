@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 from contextlib import ExitStack, contextmanager
-import importlib
+from powerview.utils.session import session_lock, recover_interrupted_session
 import os
-import shlex
 import sys
 
 
@@ -36,45 +35,24 @@ except ImportError:
     import readline
 sys.modules['readline'] = readline
 
-_LAZY_IMPORTS = {
-    'session_lock': ('powerview.utils.session', 'session_lock'),
-    'recover_interrupted_session': ('powerview.utils.session', 'recover_interrupted_session'),
-    'PowerView': ('powerview.powerview', 'PowerView'),
-    'sanitize_component': ('powerview.utils.helpers', 'sanitize_component'),
-    'IDict': ('powerview.utils.helpers', 'IDict'),
-    'JSON_CAPABLE_MODULES': ('powerview.utils.constants', 'JSON_CAPABLE_MODULES'),
-    'clear_screen': ('powerview.utils.native', 'clear_screen'),
-    'FORMATTER': ('powerview.utils.formatter', 'FORMATTER'),
-    'Completer': ('powerview.utils.completer', 'Completer'),
-    'CONNECTION': ('powerview.utils.connections', 'CONNECTION'),
-    'ADWSError': ('powerview.lib.adws.error', 'ADWSError'),
-    'LOG': ('powerview.utils.logging', 'LOG'),
-    'powerview_arg_parse': ('powerview.utils.parsers', 'powerview_arg_parse'),
-    'arg_parse': ('powerview.utils.parsers', 'arg_parse'),
-    'PluginRegistry': ('powerview.plugins.registry', 'PluginRegistry'),
-    'load_plugins': ('powerview.plugins.loader', 'load_plugins'),
-    'get_prompt': ('powerview.utils.shell', 'get_prompt'),
-    'bcolors': ('powerview.utils.colors', 'bcolors'),
-    'get_shell_history': ('powerview.utils.history', 'get_shell_history'),
-    'ldap3': ('ldap3', None),
-}
+from powerview.powerview import PowerView
+from powerview.utils.helpers import sanitize_component, IDict
+from powerview.utils.constants import JSON_CAPABLE_MODULES
+from powerview.utils.native import clear_screen
+from powerview.utils.formatter import FORMATTER
+from powerview.utils.completer import Completer
+from powerview.utils.connections import CONNECTION
+from powerview.lib.adws.error import ADWSError
+from powerview.utils.logging import LOG
+from powerview.utils.parsers import powerview_arg_parse, arg_parse
+from powerview.plugins.registry import PluginRegistry
+from powerview.plugins.loader import load_plugins
+from powerview.utils.shell import get_prompt
+from powerview.utils.colors import bcolors
+from powerview.utils.history import get_shell_history
 
-
-def _lazy(name):
-    ns = globals()
-    if name in ns:
-        return ns[name]
-    mod_name, attr_name = _LAZY_IMPORTS[name]
-    mod = importlib.import_module(mod_name)
-    val = getattr(mod, attr_name) if attr_name else mod
-    ns[name] = val
-    return val
-
-
-def __getattr__(name):
-    if name in _LAZY_IMPORTS:
-        return _lazy(name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+import ldap3
+import shlex
 
 def normalize_identity_value(value):
     if value is None:
@@ -96,27 +74,7 @@ def main():
     Handles command-line argument parsing, LDAP connection setup,
     and interactive command processing.
     """
-    args = _lazy('arg_parse')()
-
-    sanitize_component = _lazy('sanitize_component')
-    IDict = _lazy('IDict')
-    JSON_CAPABLE_MODULES = _lazy('JSON_CAPABLE_MODULES')
-    clear_screen = _lazy('clear_screen')
-    FORMATTER = _lazy('FORMATTER')
-    Completer = _lazy('Completer')
-    CONNECTION = _lazy('CONNECTION')
-    PowerView = _lazy('PowerView')
-    ADWSError = _lazy('ADWSError')
-    LOG = _lazy('LOG')
-    powerview_arg_parse = _lazy('powerview_arg_parse')
-    PluginRegistry = _lazy('PluginRegistry')
-    load_plugins = _lazy('load_plugins')
-    get_prompt = _lazy('get_prompt')
-    bcolors = _lazy('bcolors')
-    get_shell_history = _lazy('get_shell_history')
-    ldap3 = _lazy('ldap3')
-    session_lock = _lazy('session_lock')
-    recover_interrupted_session = _lazy('recover_interrupted_session')
+    args = arg_parse()
 
     flat_domain = args.domain.split('.')[0] if '.' in args.domain else args.domain
     folder_name = sanitize_component(flat_domain.lower()) or "default-log"

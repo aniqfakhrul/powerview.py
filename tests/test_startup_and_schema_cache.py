@@ -1,6 +1,5 @@
+import logging
 import os
-import subprocess
-import sys
 import tempfile
 import unittest
 from argparse import Namespace
@@ -230,36 +229,23 @@ class StartupAndSchemaCacheTests(unittest.TestCase):
 
         conn2._kerberos_spnego_fallback.assert_called_once()
 
-    def test_lazy_imports_defer_heavy_modules(self):
-        script = (
-            "import sys, powerview, powerview.powerview; "
-            "deferred = ["
-            "'powerview.modules.ldapattack', 'powerview.modules.ca', 'powerview.modules.exchange', "
-            "'powerview.modules.sccm', 'powerview.modules.gpo', 'powerview.modules.kerberoast', "
-            "'powerview.modules.asreproast', 'powerview.modules.shadowcred', 'powerview.lib.tsts', "
-            "'powerview.lib.reg', 'powerview.lib.samr', 'chardet', 'powerview.lib.adws.core.connection', "
-            "'impacket.dcerpc.v5.dcom.wmi', 'impacket.dcerpc.v5.srvs', 'powerview.lib.ldapx'"
-            "]; "
-            "loaded = [m for m in deferred if m in sys.modules]; "
-            "assert not loaded, f'Unexpected eager imports: {loaded}'"
-        )
-        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
-
-    def test_web_and_accesscontrol_do_not_import_ldapattack_and_impacket_debug_is_silenced(self):
-        script = (
-            "import logging, sys, tempfile; "
-            "from powerview.utils.logging import LOG; "
-            "tmp = tempfile.TemporaryDirectory(); "
-            "LOG('test', root_folder=tmp.name).setup_logger('DEBUG'); "
-            "assert logging.getLogger('impacket').level == logging.INFO; "
-            "import powerview.utils.accesscontrol, powerview.web.api.server; "
-            "assert 'powerview.modules.ldapattack' not in sys.modules; "
-            "assert 'impacket.examples.ntlmrelayx.attacks' not in sys.modules; "
-            "tmp.cleanup()"
-        )
-        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+    def test_impacket_debug_logging_is_silenced_by_setup_logger(self):
+        from powerview.utils.logging import LOG
+        root = logging.getLogger()
+        orig_level = root.level
+        orig_impacket_level = logging.getLogger("impacket").level
+        orig_handlers = list(root.handlers)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                LOG("test", root_folder=tmp).setup_logger("DEBUG")
+                self.assertEqual(logging.getLogger("impacket").level, logging.INFO)
+        finally:
+            for h in list(root.handlers):
+                if h not in orig_handlers:
+                    root.removeHandler(h)
+                    h.close()
+            root.setLevel(orig_level)
+            logging.getLogger("impacket").setLevel(orig_impacket_level)
 
 
 if __name__ == "__main__":

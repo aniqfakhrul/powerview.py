@@ -38,13 +38,5 @@ COMMON_ATTRIBUTES = [
     "distinguishedName",
 ]
 
-def __getattr__(name):
-    if name == 'Server':
-        from .core.server import Server
-        globals()['Server'] = Server
-        return Server
-    if name == 'Connection':
-        from .core.connection import Connection
-        globals()['Connection'] = Connection
-        return Connection
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+from .core.server import Server
+from .core.connection import Connection

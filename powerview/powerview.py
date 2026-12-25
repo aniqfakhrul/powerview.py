@@ -1,11 +1,37 @@
 #!/usr/bin/env python3
 from powerview.utils.session import session_lock, session_locked
 from binascii import unhexlify
+from impacket.dcerpc.v5 import srvs, wkst, scmr, rprn, samr
+from impacket.krb5 import constants
+from impacket.krb5.types import Principal
+from impacket.krb5.kerberosv5 import getKerberosTGT
+from powerview.lib.dfsnm import NetrDfsRemoveStdRoot, MSRPC_UUID_DFSNM
+from impacket.dcerpc.v5.ndr import NULL
+from impacket.crypto import encryptSecret
 from typing import List, Optional
-import importlib
 
+from powerview.modules.msa import MSA
+from powerview.modules.ca import CAEnum, PARSE_TEMPLATE, UTILS
+from powerview.modules.sccm import SCCM
+from powerview.modules.smbclient import SMBClient
+from powerview.modules.kerberoast import GetUserSPNs
+from powerview.modules.asreproast import ASREProast
+from powerview.modules.dacledit import DACLedit
+from powerview.modules.products import EDR
+from powerview.modules.gpo import GPO
+from powerview.modules.exchange import ExchangeEnum
+from powerview.modules.shadowcred import ShadowCredential
 from powerview.utils.helpers import *
 from powerview.utils.query_cache import QueryCache
+from powerview.utils.accesscontrol import AccessControl
+from powerview.modules.ldapattack import (
+	ACLEnum,
+	ADUser,
+	ObjectOwner,
+	RBCD,
+	Trust
+)
+from powerview.lib.adws.error import ADWSError
 from powerview.utils.colors import bcolors
 from powerview.utils.schema import SchemaAttributeResolver, SchemaFeatureVariant, SchemaCatalog
 from powerview.utils.constants import (
@@ -24,12 +50,17 @@ from powerview.lib.dns import (
 	DNS_RPC_RECORD_A,
 	DNS_UTIL,
 )
+from powerview.lib.reg import RemoteOperations
+from powerview.lib.samr import SamrObject
+from powerview.lib.efs import EFS_UUID
 from powerview.lib.resolver import (
 	UAC,
 	LDAP
 )
 from powerview.lib.ldap3.extend import CustomExtendedOperationsRoot
+from powerview.lib.tsts import TSHandler
 
+import chardet
 from io import BytesIO
 
 import ldap3
@@ -44,61 +75,6 @@ import sys
 import random
 import time
 import contextlib
-
-_LAZY_IMPORTS = {
-	'srvs': ('impacket.dcerpc.v5.srvs', None),
-	'wkst': ('impacket.dcerpc.v5.wkst', None),
-	'scmr': ('impacket.dcerpc.v5.scmr', None),
-	'rprn': ('impacket.dcerpc.v5.rprn', None),
-	'samr': ('impacket.dcerpc.v5.samr', None),
-	'constants': ('impacket.krb5.constants', None),
-	'Principal': ('impacket.krb5.types', 'Principal'),
-	'getKerberosTGT': ('impacket.krb5.kerberosv5', 'getKerberosTGT'),
-	'NetrDfsRemoveStdRoot': ('powerview.lib.dfsnm', 'NetrDfsRemoveStdRoot'),
-	'MSRPC_UUID_DFSNM': ('powerview.lib.dfsnm', 'MSRPC_UUID_DFSNM'),
-	'NULL': ('impacket.dcerpc.v5.ndr', 'NULL'),
-	'encryptSecret': ('impacket.crypto', 'encryptSecret'),
-	'MSA': ('powerview.modules.msa', 'MSA'),
-	'CAEnum': ('powerview.modules.ca', 'CAEnum'),
-	'PARSE_TEMPLATE': ('powerview.modules.ca', 'PARSE_TEMPLATE'),
-	'UTILS': ('powerview.modules.ca', 'UTILS'),
-	'SCCM': ('powerview.modules.sccm', 'SCCM'),
-	'SMBClient': ('powerview.modules.smbclient', 'SMBClient'),
-	'GetUserSPNs': ('powerview.modules.kerberoast', 'GetUserSPNs'),
-	'ASREProast': ('powerview.modules.asreproast', 'ASREProast'),
-	'DACLedit': ('powerview.modules.dacledit', 'DACLedit'),
-	'EDR': ('powerview.modules.products', 'EDR'),
-	'GPO': ('powerview.modules.gpo', 'GPO'),
-	'ExchangeEnum': ('powerview.modules.exchange', 'ExchangeEnum'),
-	'ShadowCredential': ('powerview.modules.shadowcred', 'ShadowCredential'),
-	'AccessControl': ('powerview.utils.accesscontrol', 'AccessControl'),
-	'ACLEnum': ('powerview.modules.ldapattack', 'ACLEnum'),
-	'ADUser': ('powerview.modules.ldapattack', 'ADUser'),
-	'ObjectOwner': ('powerview.modules.ldapattack', 'ObjectOwner'),
-	'RBCD': ('powerview.modules.ldapattack', 'RBCD'),
-	'Trust': ('powerview.modules.ldapattack', 'Trust'),
-	'ADWSError': ('powerview.lib.adws.error', 'ADWSError'),
-	'RemoteOperations': ('powerview.lib.reg', 'RemoteOperations'),
-	'SamrObject': ('powerview.lib.samr', 'SamrObject'),
-	'EFS_UUID': ('powerview.lib.efs', 'EFS_UUID'),
-	'TSHandler': ('powerview.lib.tsts', 'TSHandler'),
-	'chardet': ('chardet', None),
-}
-
-def _lazy(name):
-	ns = globals()
-	if name in ns:
-		return ns[name]
-	mod_name, attr_name = _LAZY_IMPORTS[name]
-	mod = importlib.import_module(mod_name)
-	val = getattr(mod, attr_name) if attr_name else mod
-	ns[name] = val
-	return val
-
-def __getattr__(name):
-	if name in _LAZY_IMPORTS:
-		return _lazy(name)
-	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 LAPS_SCHEMA_VARIANTS = (
@@ -809,8 +785,6 @@ class PowerView:
 		return locked
 
 	def get_localuser(self, computer_name, identity=None, port=445, args=None):
-		SamrObject = _lazy('SamrObject')
-		samr = _lazy('samr')
 		entries = list()
 		identity_values = self._resolve_identity_values(identity, args)
 
@@ -1158,7 +1132,6 @@ class PowerView:
 		return succeeded
 
 	def get_domainobjectowner(self, identity=None, ldapfilter=None, searchbase=None, args=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
-		ObjectOwner = _lazy('ObjectOwner')
 		ldapfilter = args.ldapfilter if hasattr(args, 'ldapfilter') and args.ldapfilter else ldapfilter
 		searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else searchbase
 		if not searchbase:
@@ -1213,7 +1186,6 @@ class PowerView:
 		return objects
 
 	def get_domainou(self, args=None, properties=None, identity=None, searchbase=None, resolve_gplink=False, search_scope=ldap3.SUBTREE, sd_flag=None, writable=False, no_cache=False, no_vuln_check=False, raw=False):
-		AccessControl = _lazy('AccessControl')
 		def_prop = [
 			'objectClass',
 			'ou',
@@ -1413,7 +1385,6 @@ class PowerView:
 		return writable_entries
 
 	def get_domainobjectacl(self, identity=None, security_identifier=None, ldapfilter=None, resolveguids=False, guids_map_dict=None, searchbase=None, args=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False, depth=0, include_ace_identity=False, *, interesting_only=False, rights_filter=None, include_broad_trustees=False, include_deleted=False):
-		ACLEnum = _lazy('ACLEnum')
 		include_ace_identity = include_ace_identity or bool(getattr(args, 'include_ace_identity', False))
 		if args:
 			if getattr(args, 'security_identifier', None):
@@ -1634,7 +1605,6 @@ class PowerView:
 		)
 
 	def get_domaincomputer(self, args=None, properties=None, identity=None, searchbase=None, resolvesids=False, ldapfilter=None, include_ip=False, include_laps=False, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
-		RBCD = _lazy('RBCD')
 		def_prop = [
 			'objectClass',
 			'lastLogonTimestamp',
@@ -1923,7 +1893,6 @@ class PowerView:
 		return entries
 
 	def add_domaingmsa(self, identity=None, principals_allowed_to_retrieve_managed_password=None, dnshostname=None, basedn=None, args=None):
-		MSA = _lazy('MSA')
 		dnshostname = args.dnshostname if args and hasattr(args, 'dnshostname') and args.dnshostname else dnshostname
 		principals_allowed_to_retrieve_managed_password = args.principals_allowed_to_retrieve_managed_password if args and hasattr(args, 'principals_allowed_to_retrieve_managed_password') and args.principals_allowed_to_retrieve_managed_password else principals_allowed_to_retrieve_managed_password
 		identity_values = self._resolve_identity_values(identity, args)
@@ -2057,7 +2026,6 @@ class PowerView:
 		return True
 
 	def get_domainrbcd(self, identity=None, args=None, no_cache=False, no_vuln_check=False, raw=True):
-		RBCD = _lazy('RBCD')
 		properties = [
 			"sAMAccountName",
 			"sAMAccountType",
@@ -2578,7 +2546,6 @@ class PowerView:
 		)
 
 	def get_domaingpolocalgroup(self, args=None, identity=None):
-		chardet = _lazy('chardet')
 		if identity is None and args and hasattr(args, 'identity') and args.identity:
 			identity = args.identity
 		new_entries = []
@@ -2647,8 +2614,6 @@ class PowerView:
 		Parse GPO settings from SYSVOL share
 		Returns dictionary containing Machine and User configurations
 		"""
-		GPO = _lazy('GPO')
-		chardet = _lazy('chardet')
 		searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else searchbase
 		no_cache = args.no_cache if hasattr(args, 'no_cache') and args.no_cache else no_cache
 		no_vuln_check = args.no_vuln_check if hasattr(args, 'no_vuln_check') and args.no_vuln_check else no_vuln_check
@@ -3008,7 +2973,6 @@ class PowerView:
 		return identity
 
 	def get_domain(self, args=None, properties=None, identity=None, searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False, _fallback_retried=False):
-		ADWSError = _lazy('ADWSError')
 		properties = args.properties if hasattr(args, 'properties') and args.properties else properties
 		if not properties:
 			properties = ALL_ATTRIBUTES
@@ -3288,7 +3252,6 @@ class PowerView:
 		return processed_entries
 
 	def get_domainsccm(self, args=None, properties=None, identity=None, searchbase=None, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
-		SCCM = _lazy('SCCM')
 		catalog = SchemaCatalog.from_server(getattr(self, 'ldap_server', None))
 		if catalog.available and not catalog.has_class('mSSMSManagementPoint'):
 			logging.info('[Get-DomainSCCM] The directory schema does not contain SCCM management points')
@@ -3374,7 +3337,6 @@ class PowerView:
 		raise NotImplementedError('SCCM Datalib content enumeration is not implemented. Use Get-DomainSCCM -CheckDatalib to check endpoint availability.')
 
 	def get_domainca(self, args=None, identity=None, properties=None, check_all=False, search_scope=ldap3.SUBTREE, no_cache=False, no_vuln_check=False, raw=False):
-		CAEnum = _lazy('CAEnum')
 		def_prop = [
 			"cn",
 			"name",
@@ -3438,7 +3400,6 @@ class PowerView:
 		return entries
 
 	def remove_domaincatemplate(self, identity, searchbase=None, args=None):
-		CAEnum = _lazy('CAEnum')
 		if not searchbase:
 			searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else f"CN=Certificate Templates,CN=Public Key Services,CN=Services,{self.configuration_dn}"
 		identity_values = self._resolve_identity_values(identity, args)
@@ -3558,7 +3519,6 @@ class PowerView:
 			return False
 
 	def enable_rdp(self, computer=None, no_verify=False, disable_restricted_admin=False, args=None):
-		RemoteOperations = _lazy('RemoteOperations')
 		computer = args.computer if hasattr(args, 'computer') and args.computer else computer
 		no_verify = args.no_verify if hasattr(args, 'no_verify') and args.no_verify else no_verify
 		disable_restricted_admin = args.disable_restricted_admin if hasattr(args, 'disable_restricted_admin') and args.disable_restricted_admin else disable_restricted_admin
@@ -3622,7 +3582,6 @@ class PowerView:
 		return succeed
 
 	def disable_rdp(self, computer=None, no_verify=False, disable_restricted_admin=False, args=None):
-		RemoteOperations = _lazy('RemoteOperations')
 		computer = args.computer if hasattr(args, 'computer') and args.computer else computer
 		no_verify = args.no_verify if hasattr(args, 'no_verify') and args.no_verify else no_verify
 		disable_restricted_admin = args.disable_restricted_admin if hasattr(args, 'disable_restricted_admin') and args.disable_restricted_admin else disable_restricted_admin
@@ -3661,7 +3620,6 @@ class PowerView:
 					pass
 
 	def enable_shadow_rdp(self, computer=None, args=None):
-		RemoteOperations = _lazy('RemoteOperations')
 		computer = args.computer if hasattr(args, 'computer') and args.computer else computer
 
 		identity = self._resolve_host(computer)
@@ -3695,7 +3653,6 @@ class PowerView:
 		return True
 
 	def disable_shadow_rdp(self, computer=None, args=None):
-		RemoteOperations = _lazy('RemoteOperations')
 		computer = args.computer if hasattr(args, 'computer') and args.computer else computer
 
 		identity = self._resolve_host(computer)
@@ -3835,7 +3792,6 @@ class PowerView:
 			return False
 
 	def enable_efsrpc(self, computer=None, port=135, args=None):
-		EFS_UUID = _lazy('EFS_UUID')
 		computer = args.computer if hasattr(args, 'computer') and args.computer else computer
 		port = args.port if hasattr(args, 'port') and args.port else port
 		
@@ -4232,8 +4188,6 @@ class PowerView:
 			return False
 
 	def add_domaincatemplateacl(self, name, principalidentity, rights=None, ca_fetch=None, args=None):
-		CAEnum = _lazy('CAEnum')
-		PARSE_TEMPLATE = _lazy('PARSE_TEMPLATE')
 		if not rights:
 			if args and hasattr(args, 'rights') and args.rights:
 				rights = args.rights
@@ -4300,8 +4254,6 @@ class PowerView:
 			return False
 
 	def add_domaincatemplate(self, displayname, name=None, args=None):
-		CAEnum = _lazy('CAEnum')
-		UTILS = _lazy('UTILS')
 		ca_fetch = CAEnum(self)
 
 		if not name:
@@ -4446,8 +4398,6 @@ class PowerView:
 		return succeed
 
 	def get_domaincatemplate(self, args=None, properties=None, identity=None, vulnerable=False, searchbase=None, resolve_sids=False, no_cache=False, no_vuln_check=False, raw=False):
-		CAEnum = _lazy('CAEnum')
-		PARSE_TEMPLATE = _lazy('PARSE_TEMPLATE')
 		sid_cache = {}
 		def _resolve_sid(sid):
 			if sid not in sid_cache:
@@ -4694,7 +4644,6 @@ class PowerView:
 		return entries
 
 	def set_domainrbcd(self, identity, delegatefrom, searchbase=None, args=None, raw=True):
-		RBCD = _lazy('RBCD')
 		if not searchbase:
 			searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else self.root_dn
 		identity_values = self._resolve_identity_values(identity, args)
@@ -4767,7 +4716,6 @@ class PowerView:
 		return True
 
 	def set_shadowcredential(self, identity=None, action="add", device_id=None, export="PFX", cert_outfile=None, pfx_password=None, no_password=False, key_size=2048, searchbase=None, use_drs=False, args=None):
-		ShadowCredential = _lazy('ShadowCredential')
 		if args is not None:
 			if hasattr(args, 'identity') and args.identity is not None and identity is None:
 				identity = args.identity
@@ -4819,7 +4767,6 @@ class PowerView:
 		return result
 
 	def get_shadowcredential(self, identity=None, searchbase=None, use_drs=False, args=None):
-		ShadowCredential = _lazy('ShadowCredential')
 		if args is not None:
 			if hasattr(args, 'identity') and args.identity is not None and identity is None:
 				identity = args.identity
@@ -4865,7 +4812,6 @@ class PowerView:
 		return all_entries or None
 
 	def remove_shadowcredential(self, identity=None, device_id=None, clear_all=False, searchbase=None, use_drs=False, args=None):
-		ShadowCredential = _lazy('ShadowCredential')
 		if args is not None:
 			if hasattr(args, 'identity') and args.identity is not None and identity is None:
 				identity = args.identity
@@ -4918,7 +4864,6 @@ class PowerView:
 		Returns:
 		bool: True if successful, False otherwise.
 		"""
-		ObjectOwner = _lazy('ObjectOwner')
 		if not searchbase:
 			searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else self.root_dn
 		
@@ -4979,7 +4924,6 @@ class PowerView:
 		return succeeded
 
 	def set_domaincatemplate(self, identity, args=None):
-		CAEnum = _lazy('CAEnum')
 		if not args or not identity:
 			logging.error("[Set-DomainCATemplate] No identity or args supplied")
 			return
@@ -5276,7 +5220,6 @@ class PowerView:
 		return succeeded
 
 	def remove_domainuser(self, identity):
-		ADUser = _lazy('ADUser')
 		identity_values = self._resolve_identity_values(identity)
 		if len(identity_values) > 1:
 			results = []
@@ -5298,7 +5241,6 @@ class PowerView:
 		return result
 
 	def add_domaingroup(self, groupname, basedn=None, args=None):
-		SamrObject = _lazy('SamrObject')
 		identity_values = self._resolve_identity_values(groupname, args)
 		if len(identity_values) > 1:
 			results = []
@@ -5353,7 +5295,6 @@ class PowerView:
 		return True
 
 	def add_domainuser(self, username, password, basedn=None, args=None):
-		ADUser = _lazy('ADUser')
 		parent_dn_entries = f"CN=Users,{self.root_dn}"
 		if basedn:
 			parent_dn_entries = basedn
@@ -5411,7 +5352,6 @@ class PowerView:
 			return True
 
 	def set_domainobjectacl(self, targetidentity, ace, access_mask=None, ace_type=None, ace_flags=None):
-		DACLedit = _lazy('DACLedit')
 		entries = self.get_domainobject(
 			identity=targetidentity, properties=['objectSid', 'distinguishedName', 'sAMAccountName', 'nTSecurityDescriptor'],
 			sd_flag=0x04, no_cache=True,
@@ -5431,7 +5371,6 @@ class PowerView:
 		return editor.edit_exact(ace, access_mask=access_mask, ace_type=ace_type, ace_flags=ace_flags)
 
 	def remove_domainobjectacl(self, targetidentity, principalidentity=None, rights="fullcontrol", rights_guid=None, ace_type="allowed", inheritance=False, ace=None):
-		DACLedit = _lazy('DACLedit')
 		if ace is None and not principalidentity:
 			raise ValueError("PrincipalIdentity is required for preset-based removal.")
 		if ace is not None and (principalidentity is not None or rights != "fullcontrol" or rights_guid is not None or ace_type != "allowed" or inheritance):
@@ -5513,7 +5452,6 @@ class PowerView:
 
 	def add_domainobjectacl(self, targetidentity, principalidentity, rights="fullcontrol", rights_guid=None, ace_type="allowed", inheritance=False):
 		# verify if target identity exists
-		DACLedit = _lazy('DACLedit')
 		target_entries = self.get_domainobject(identity=targetidentity, properties=['objectSid', 'distinguishedName', 'sAMAccountName','nTSecurityDescriptor'], sd_flag=0x04, no_cache=True)
 		
 		target_dn = None
@@ -5586,7 +5524,6 @@ class PowerView:
 			return False
 
 	def remove_domaincomputer(self, computer_name, args=None):
-		SamrObject = _lazy('SamrObject')
 		if computer_name[-1] != '$':
 			computer_name += '$'
 
@@ -5785,7 +5722,6 @@ class PowerView:
 		return entries
 
 	def add_domaindmsa(self, identity=None, supersededaccount=None, principals_allowed_to_retrieve_managed_password=None, dnshostname=None, hidden=False, basedn=None, args=None):
-		MSA = _lazy('MSA')
 		if identity is None and args and hasattr(args, 'identity'):
 			identity = args.identity
 		supersededaccount = args.supersededaccount if args and hasattr(args, 'supersededaccount') else supersededaccount
@@ -5988,7 +5924,6 @@ class PowerView:
 		return True
 
 	def add_domaincomputer(self, computer_name=None, computer_pass=None, no_password=False, basedn=None, args=None):
-		SamrObject = _lazy('SamrObject')
 		computer_name = args.computername if args and hasattr(args, 'computername') else computer_name
 		computer_pass = args.computerpass if args and hasattr(args, 'computerpass') else computer_pass
 		no_password = args.no_password if args and hasattr(args, 'no_password') else no_password
@@ -6243,8 +6178,6 @@ class PowerView:
 		return entries
 
 	def set_domainuserpassword(self, identity, accountpassword, oldpassword=None, args=None):
-		ADWSError = _lazy('ADWSError')
-		SamrObject = _lazy('SamrObject')
 		identity_values = self._resolve_identity_values(identity, args)
 		if len(identity_values) > 1:
 			results = []
@@ -6317,8 +6250,6 @@ class PowerView:
 				return False
 
 	def set_domaincomputerpassword(self, identity, accountpassword, oldpassword=None, args=None):
-		ADWSError = _lazy('ADWSError')
-		SamrObject = _lazy('SamrObject')
 		identity_values = self._resolve_identity_values(identity, args)
 		if len(identity_values) > 1:
 			results = []
@@ -6597,8 +6528,6 @@ class PowerView:
 		return succeeded
 
 	def invoke_dfscoerce(self, target=None, listener=None, args=None):
-		MSRPC_UUID_DFSNM = _lazy('MSRPC_UUID_DFSNM')
-		NetrDfsRemoveStdRoot = _lazy('NetrDfsRemoveStdRoot')
 		entry = {}
 		target = target if target else (args.target if args else None)
 		target = self._resolve_host(target)
@@ -6651,8 +6580,6 @@ class PowerView:
 
 	def invoke_printerbug(self, target=None, listener=None, args=None):
 		# https://github.com/dirkjanm/krbrelayx/blob/master/printerbug.py
-		NULL = _lazy('NULL')
-		rprn = _lazy('rprn')
 		entry = {}
 		target = target if target else (args.target if args else None)
 		target = self._resolve_host(target)
@@ -6724,7 +6651,6 @@ class PowerView:
 		return [entry]
 
 	def invoke_asreproast(self, identity=None, searchbase=None, args=None, no_cache=False):
-		ASREProast = _lazy('ASREProast')
 		if identity is None and hasattr(args, 'identity') and args.identity:
 			identity = args.identity
 		searchbase = args.searchbase if hasattr(args, 'searchbase') and args.searchbase else searchbase
@@ -6776,7 +6702,6 @@ class PowerView:
 		return entries
 
 	def invoke_kerberoast(self, identity=None, target_domain=None, opsec=False, searchbase=None, args=None, no_cache=False):
-		GetUserSPNs = _lazy('GetUserSPNs')
 		if identity is None and hasattr(args, 'identity') and args.identity:
 			identity = args.identity
 		target_domain = args.server if hasattr(args, 'server') and args.server else target_domain
@@ -6921,7 +6846,6 @@ class PowerView:
 		return results
 
 	def get_regloggedon(self, computer_name, port=445, args=None):
-		RemoteOperations = _lazy('RemoteOperations')
 		entries = list()
 		computer_name = self._resolve_host(computer_name)
 		if not computer_name:
@@ -6959,7 +6883,6 @@ class PowerView:
 		return entries
 
 	def get_netloggedon(self, computer_name, username=None, password=None, domain=None, lmhash=None, nthash=None, port=445, args=None):
-		wkst = _lazy('wkst')
 		username, password, domain, lmhash, nthash = self._extract_alt_creds(username, password, domain, lmhash, nthash, args)
 
 		if username and not (password or lmhash or nthash):
@@ -7106,7 +7029,6 @@ class PowerView:
 		return username, password, domain, lmhash, nthash
 
 	def get_eventlogchannel(self, computer_name, username=None, password=None, domain=None, lmhash=None, nthash=None, args=None):
-		EDR = _lazy('EDR')
 		username, password, domain, lmhash, nthash = self._extract_alt_creds(username, password, domain, lmhash, nthash, args)
 		if username and not (password or lmhash or nthash):
 			logging.error("[Get-EventLogChannel] Password or hash is required when specifying a username")
@@ -7136,7 +7058,6 @@ class PowerView:
 			eq.disconnect()
 
 	def get_eventlogpublisher(self, computer_name, username=None, password=None, domain=None, lmhash=None, nthash=None, args=None):
-		EDR = _lazy('EDR')
 		username, password, domain, lmhash, nthash = self._extract_alt_creds(username, password, domain, lmhash, nthash, args)
 		if username and not (password or lmhash or nthash):
 			logging.error("[Get-EventLogPublisher] Password or hash is required when specifying a username")
@@ -7175,7 +7096,6 @@ class PowerView:
 		port=445,
 		args=None
 	):
-		wkst = _lazy('wkst')
 		username, password, domain, lmhash, nthash = self._extract_alt_creds(username, password, domain, lmhash, nthash, args)
 
 		if username and not (password or lmhash or nthash):
@@ -7320,7 +7240,6 @@ class PowerView:
 		return entries
 
 	def get_netshare(self, args):
-		SMBClient = _lazy('SMBClient')
 		host_inp = args.computer if hasattr(args, 'computer') and args.computer else getattr(args, 'computername', None)
 		host = self._resolve_host(host_inp, getattr(args, 'server', None))
 
@@ -7359,8 +7278,6 @@ class PowerView:
 		service_name,
 		port=445
 	):
-		NULL = _lazy('NULL')
-		scmr = _lazy('scmr')
 		if not computer_name or not service_name:
 			if self.args.stack_trace:
 				raise ValueError("[Remove-NetService] Computer name, service name, and path are required")
@@ -7418,8 +7335,6 @@ class PowerView:
 		service_name,
 		port=445
 	):
-		NULL = _lazy('NULL')
-		scmr = _lazy('scmr')
 		if not computer_name or not service_name:
 			if self.args.stack_trace:
 				raise ValueError("[Stop-NetService] Computer name, service name, and path are required")
@@ -7477,8 +7392,6 @@ class PowerView:
 		service_name,
 		port=445
 	):
-		NULL = _lazy('NULL')
-		scmr = _lazy('scmr')
 		if not computer_name or not service_name:
 			if self.args.stack_trace:
 				raise ValueError("[Start-NetService] Computer name, service name, and path are required")
@@ -7533,8 +7446,6 @@ class PowerView:
 
 	@staticmethod
 	def _encrypt_service_password(dce, conn, target, password):
-		NULL = _lazy('NULL')
-		encryptSecret = _lazy('encryptSecret')
 		if not password:
 			return NULL
 		smb_conn = None
@@ -7569,8 +7480,6 @@ class PowerView:
 		port=445
 	):
 
-		NULL = _lazy('NULL')
-		scmr = _lazy('scmr')
 		if not computer_name or not service_name:
 			if self.args.stack_trace:
 				raise ValueError("[Add-NetService] Computer name, service name, and path are required")
@@ -7674,8 +7583,6 @@ class PowerView:
 		password=None,
 		port=445
 	):
-		NULL = _lazy('NULL')
-		scmr = _lazy('scmr')
 		if not computer_name or not service_name:
 			if self.args.stack_trace:
 				raise ValueError("[Set-NetService] Computer name, service name, and path are required")
@@ -7784,8 +7691,6 @@ class PowerView:
 		raw=False
 	):
 
-		EDR = _lazy('EDR')
-		scmr = _lazy('scmr')
 		KNOWN_PROTOCOLS = {
 			139: {'bindstr': r'ncacn_np:%s[\pipe\svcctl]', 'set_host': True},
 			445: {'bindstr': r'ncacn_np:%s[\pipe\svcctl]', 'set_host': True},
@@ -7901,7 +7806,6 @@ class PowerView:
 		return entries
 
 	def invoke_messagebox(self, identity=None, session_id=None, title=None, message=None, style=MSGBOX_TYPE.MB_OKCANCEL, timeout=0, dontwait=True, username=None, password=None, domain=None, lmhash=None, nthash=None, port=445, args=None):
-		TSHandler = _lazy('TSHandler')
 		username, password, domain, lmhash, nthash = self._extract_alt_creds(username, password, domain, lmhash, nthash, args)
 		if args:
 			if session_id is None and hasattr(args, 'session_id'):
@@ -7966,10 +7870,6 @@ class PowerView:
 		return success
 
 	def invoke_badsuccessor(self, identity=None, dmsaname=None, principalallowed=None, targetidentity=None, basedn=None, force=False, no_delete=False, nocache=False, args=None):
-		MSA = _lazy('MSA')
-		Principal = _lazy('Principal')
-		constants = _lazy('constants')
-		getKerberosTGT = _lazy('getKerberosTGT')
 		if args:
 			if dmsaname is None and hasattr(args, 'dmsaname') and args.dmsaname:
 				dmsaname = args.dmsaname
@@ -8158,7 +8058,6 @@ class PowerView:
 		return entries
 
 	def get_netterminalsession(self, identity=None, username=None, password=None, domain=None, lmhash=None, nthash=None, port=445, args=None):
-		TSHandler = _lazy('TSHandler')
 		username, password, domain, lmhash, nthash = self._extract_alt_creds(username, password, domain, lmhash, nthash, args)
 
 		if username and not (password or lmhash or nthash):
@@ -8187,7 +8086,6 @@ class PowerView:
 		return results
 
 	def remove_netterminalsession(self, identity=None, session_id=None, username=None, password=None, domain=None, lmhash=None, nthash=None, port=445, args=None):
-		TSHandler = _lazy('TSHandler')
 		username, password, domain, lmhash, nthash = self._extract_alt_creds(username, password, domain, lmhash, nthash, args)
 		if args:
 			if session_id is None and hasattr(args, 'session_id'):
@@ -8244,7 +8142,6 @@ class PowerView:
 		return success
 
 	def logoff_session(self, identity=None, session_id=None, username=None, password=None, domain=None, lmhash=None, nthash=None, port=445, args=None):
-		TSHandler = _lazy('TSHandler')
 		username, password, domain, lmhash, nthash = self._extract_alt_creds(username, password, domain, lmhash, nthash, args)
 		if args:
 			if session_id is None and hasattr(args, 'session_id'):
@@ -8301,7 +8198,6 @@ class PowerView:
 		return success
 
 	def stop_computer(self, identity=None, username=None, password=None, domain=None, lmhash=None, nthash=None, port=445, args=None):
-		TSHandler = _lazy('TSHandler')
 		username, password, domain, lmhash, nthash = self._extract_alt_creds(username, password, domain, lmhash, nthash, args)
 
 		if username and not (password or lmhash or nthash):
@@ -8334,7 +8230,6 @@ class PowerView:
 		return success
 
 	def restart_computer(self, identity=None, username=None, password=None, domain=None, lmhash=None, nthash=None, port=445, args=None):
-		TSHandler = _lazy('TSHandler')
 		username, password, domain, lmhash, nthash = self._extract_alt_creds(username, password, domain, lmhash, nthash, args)
 
 		if username and not (password or lmhash or nthash):
@@ -8367,7 +8262,6 @@ class PowerView:
 		return success
 
 	def get_netprocess(self, identity=None, pid=None, name=None, username=None, password=None, domain=None, lmhash=None, nthash=None, port=445, args=None):
-		TSHandler = _lazy('TSHandler')
 		username, password, domain, lmhash, nthash = self._extract_alt_creds(username, password, domain, lmhash, nthash, args)
 		if args:
 			if pid is None and hasattr(args, 'pid'):
@@ -8401,7 +8295,6 @@ class PowerView:
 		return results
 
 	def stop_netprocess(self, identity=None, pid=None, name=None, username=None, password=None, domain=None, lmhash=None, nthash=None, port=445, args=None):
-		TSHandler = _lazy('TSHandler')
 		username, password, domain, lmhash, nthash = self._extract_alt_creds(username, password, domain, lmhash, nthash, args)
 		if args:
 			if pid is None and hasattr(args, 'pid'):
@@ -8434,8 +8327,6 @@ class PowerView:
 		return ts.do_taskkill(pid=pid, name=name)
 
 	def get_netsession(self, identity=None, username=None, password=None, domain=None, lmhash=None, nthash=None, port=445, args=None):
-		NULL = _lazy('NULL')
-		srvs = _lazy('srvs')
 		username, password, domain, lmhash, nthash = self._extract_alt_creds(username, password, domain, lmhash, nthash, args)
 
 		if username and not (password or lmhash or nthash):
@@ -8518,8 +8409,6 @@ class PowerView:
 				pass
 
 	def remove_netsession(self, computer=None, target_session=None, username=None, password=None, domain=None, lmhash=None, nthash=None, port=445, args=None):
-		NULL = _lazy('NULL')
-		srvs = _lazy('srvs')
 		if not computer and not target_session:
 			logging.error("[Remove-NetSession] Either computer or target_session is required")
 			return
@@ -8629,7 +8518,6 @@ class PowerView:
 					for entry in trust['trustAuthIncoming']['Entries']:
 						print(f"Found {entry['KeyType']} key: {entry['Key']}")
 		"""
-		Trust = _lazy('Trust')
 		import datetime
 		
 		def_prop = [
@@ -8719,7 +8607,6 @@ class PowerView:
 		Returns:
 			List of Exchange servers with their properties
 		"""
-		ExchangeEnum = _lazy('ExchangeEnum')
 		properties = args.properties if hasattr(args, 'properties') and args.properties else properties
 		if identity is None and hasattr(args, 'identity') and args.identity:
 			identity = args.identity
@@ -8778,7 +8665,6 @@ class PowerView:
 		Returns:
 			List of Exchange mailboxes with their properties
 		"""
-		ExchangeEnum = _lazy('ExchangeEnum')
 		properties = args.properties if hasattr(args, 'properties') and args.properties else properties
 		if identity is None and hasattr(args, 'identity') and args.identity:
 			identity = args.identity
@@ -8822,7 +8708,6 @@ class PowerView:
 		Returns:
 			List of Exchange mailbox databases with their properties
 		"""
-		ExchangeEnum = _lazy('ExchangeEnum')
 		properties = args.properties if hasattr(args, 'properties') and args.properties else properties
 		if identity is None and hasattr(args, 'identity') and args.identity:
 			identity = args.identity
@@ -8870,7 +8755,6 @@ class PowerView:
 		Returns:
 			List of Exchange objects with permission information and potential attack vectors
 		"""
-		ExchangeEnum = _lazy('ExchangeEnum')
 		properties = args.properties if hasattr(args, 'properties') and args.properties else properties
 		if identity is None and hasattr(args, 'identity') and args.identity:
 			identity = args.identity

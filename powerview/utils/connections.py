@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 from powerview.utils.session import session_lock, session_locked, share_session_lock
+from impacket.smbconnection import SMBConnection, SessionError
+from impacket.dcerpc.v5 import samr, epm, transport
+from impacket.dcerpc.v5.rpcrt import RPC_C_AUTHN_WINNT, RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_AUTHN_GSS_NEGOTIATE
+from impacket.dcerpc.v5.dtypes import NULL
 from impacket.spnego import SPNEGO_NegTokenResp
+from impacket.uuid import uuidtup_to_bin
 # for relay used
 from impacket.examples.ntlmrelayx.servers.httprelayserver import HTTPRelayServer
 from impacket.examples.ntlmrelayx.clients.ldaprelayclient import LDAPRelayClient
@@ -8,6 +13,9 @@ from impacket.examples.ntlmrelayx.utils.config import NTLMRelayxConfig
 from impacket.examples.ntlmrelayx.utils.targetsutils import TargetsProcessor
 from impacket.ntlm import NTLMAuthChallenge, NTLMAuthNegotiate, NTLMSSP_NEGOTIATE_SIGN, NTLMSSP_NEGOTIATE_ALWAYS_SIGN, NTLMAuthChallengeResponse, NTLMSSP_NEGOTIATE_KEY_EXCH, NTLMSSP_NEGOTIATE_VERSION, NTLMSSP_NEGOTIATE_UNICODE
 from impacket.nt_errors import STATUS_SUCCESS, STATUS_ACCESS_DENIED
+from impacket.dcerpc.v5.dcomrt import DCOMConnection
+from impacket.dcerpc.v5.dcom import wmi
+from impacket.dcerpc.v5.dcom.wmi import DCERPCSessionError
 
 from powerview.utils.helpers import (
 	get_machine_name,
@@ -25,13 +33,16 @@ from powerview.lib.resolver import (
 	TRUST,
 	EXCHANGE
 )
+from powerview.utils.certificate import (
+	load_pfx,
+	key_to_pem,
+	cert_to_pem
+)
 import contextlib
 import hashlib
-import importlib
 import importlib.util
 import random
 import ssl
-import sys
 import threading
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -49,60 +60,17 @@ from impacket import ntlm as _impacket_ntlm
 
 from ldap3.operation import bind
 from ldap3.core.results import RESULT_SUCCESS, RESULT_STRONGER_AUTH_REQUIRED
+import powerview.lib.adws as adws
 from ldap3 import Connection as LDAP3Connection, Server as LDAP3Server
+from powerview.lib.adws.core.connection import Connection as ADWSConnection
+from powerview.lib.adws.core.server import Server as ADWSServer
+from powerview.lib.krb5.gss import GSSError, accept_ap_rep
 from powerview.lib.ldap3.filters import restore_filter_escape_decoding
 from powerview.lib.ldap3.sasl import SaslSocket, install_ldap_protection
+from powerview.lib.ldapx import attach as attach_obfuscation, detach as detach_obfuscation
 from powerview.utils.obfuscation import ObfuscationSettings
 
 restore_filter_escape_decoding()
-
-_LAZY_IMPORTS = {
-	'SMBConnection': ('impacket.smbconnection', 'SMBConnection'),
-	'SessionError': ('impacket.smbconnection', 'SessionError'),
-	'samr': ('impacket.dcerpc.v5.samr', None),
-	'epm': ('impacket.dcerpc.v5.epm', None),
-	'transport': ('impacket.dcerpc.v5.transport', None),
-	'RPC_C_AUTHN_WINNT': ('impacket.dcerpc.v5.rpcrt', 'RPC_C_AUTHN_WINNT'),
-	'RPC_C_AUTHN_LEVEL_PKT_PRIVACY': ('impacket.dcerpc.v5.rpcrt', 'RPC_C_AUTHN_LEVEL_PKT_PRIVACY'),
-	'RPC_C_AUTHN_GSS_NEGOTIATE': ('impacket.dcerpc.v5.rpcrt', 'RPC_C_AUTHN_GSS_NEGOTIATE'),
-	'NULL': ('impacket.dcerpc.v5.dtypes', 'NULL'),
-	'uuidtup_to_bin': ('impacket.uuid', 'uuidtup_to_bin'),
-	'DCOMConnection': ('impacket.dcerpc.v5.dcomrt', 'DCOMConnection'),
-	'wmi': ('impacket.dcerpc.v5.dcom.wmi', None),
-	'DCERPCSessionError': ('impacket.dcerpc.v5.dcom.wmi', 'DCERPCSessionError'),
-	'load_pfx': ('powerview.utils.certificate', 'load_pfx'),
-	'key_to_pem': ('powerview.utils.certificate', 'key_to_pem'),
-	'cert_to_pem': ('powerview.utils.certificate', 'cert_to_pem'),
-	'adws': ('powerview.lib.adws', None),
-	'ADWSConnection': ('powerview.lib.adws.core.connection', 'Connection'),
-	'GSSError': ('powerview.lib.krb5.gss', 'GSSError'),
-	'accept_ap_rep': ('powerview.lib.krb5.gss', 'accept_ap_rep'),
-	'attach_obfuscation': ('powerview.lib.ldapx', 'attach'),
-	'detach_obfuscation': ('powerview.lib.ldapx', 'detach'),
-}
-
-def _lazy(name):
-	ns = globals()
-	if name in ns:
-		return ns[name]
-	mod_name, attr_name = _LAZY_IMPORTS[name]
-	mod = importlib.import_module(mod_name)
-	val = getattr(mod, attr_name) if attr_name else mod
-	ns[name] = val
-	return val
-
-def __getattr__(name):
-	if name in _LAZY_IMPORTS:
-		return _lazy(name)
-	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-def _is_adws_connection(obj):
-	mod = sys.modules.get('powerview.lib.adws.core.connection')
-	return mod is not None and isinstance(obj, mod.Connection)
-
-def _is_adws_server(obj):
-	mod = sys.modules.get('powerview.lib.adws.core.server')
-	return mod is not None and isinstance(obj, mod.Server)
 
 _LDAP_FORMATTERS = {
 	"sAMAccountType": LDAP.resolve_samaccounttype,
@@ -1002,11 +970,10 @@ class SMBConnectionPool(ConnectionPool):
 def apply_obfuscation(session, settings: ObfuscationSettings | None) -> None:
 	if isinstance(session, LDAP3Connection):
 		if settings is None:
-			if 'detach_obfuscation' in globals() or 'powerview.lib.ldapx' in sys.modules:
-				_lazy('detach_obfuscation')(session)
+			detach_obfuscation(session)
 		else:
-			_lazy('attach_obfuscation')(session, settings.obfuscator, settings.operations)
-	elif _is_adws_connection(session):
+			attach_obfuscation(session, settings.obfuscator, settings.operations)
+	elif isinstance(session, ADWSConnection):
 		searches = settings is not None and "search" in settings.operations
 		session.obfuscator = settings.obfuscator if searches else None
 
@@ -1197,14 +1164,14 @@ class CONNECTION:
 
 			try:
 				logging.debug("Loading certificate without password")
-				self.key, self.cert = _lazy('load_pfx')(pfx)
+				self.key, self.cert = load_pfx(pfx)
 			except ValueError as e:
 				if "Invalid password or PKCS12 data" in str(e):
 					logging.warning("Certificate requires password. Supply password")
 					from getpass import getpass
 					self.pfx_pass = getpass("Password:").encode()
 					try:
-						self.key, self.cert = _lazy('load_pfx')(pfx, self.pfx_pass)
+						self.key, self.cert = load_pfx(pfx, self.pfx_pass)
 					except Exception as pass_err:
 						logging.error(f"Failed to load certificate: {str(pass_err)}")
 						raise ConnectionSetupError(f"Failed to load certificate: {str(pass_err)}") from pass_err
@@ -1292,7 +1259,7 @@ class CONNECTION:
 	@session_locked
 	def switch_identity(self, domain, username, password='', lmhash='', nthash=''):
 		old_session = self.ldap_session
-		if _is_adws_connection(old_session) or getattr(self, 'use_adws', False):
+		if isinstance(old_session, ADWSConnection) or getattr(self, 'use_adws', False):
 			target = getattr(getattr(old_session, 'server', None), 'host', None) or getattr(self, 'ldap_address', None) or getattr(self, 'dc_ip', None)
 			self.ldap_server, self.ldap_session = self.init_adws_connection(
 				target,
@@ -1629,7 +1596,7 @@ class CONNECTION:
 	def _ensure_schema_info(self, server, session):
 		if server is None or session is None:
 			return
-		if not isinstance(server, LDAP3Server) and not _is_adws_server(server):
+		if not isinstance(server, (LDAP3Server, ADWSServer)):
 			return
 		if not hasattr(server, 'attach_schema_info') or not hasattr(server, '_get_schema_info'):
 			return
@@ -2096,7 +2063,7 @@ class CONNECTION:
 
 			try:
 				key_file = tempfile.NamedTemporaryFile(delete=False)
-				key_file.write(_lazy('key_to_pem')(self.key))
+				key_file.write(key_to_pem(self.key))
 				key_file.close()
 			except AttributeError as e:
 				logging.error("Not a valid key file")
@@ -2104,7 +2071,7 @@ class CONNECTION:
 
 			try:
 				cert_file = tempfile.NamedTemporaryFile(delete=False)
-				cert_file.write(_lazy('cert_to_pem')(self.cert))
+				cert_file.write(cert_to_pem(self.cert))
 				cert_file.close()
 			except AttributeError as e:
 				logging.error(str(e))
@@ -2621,7 +2588,7 @@ class CONNECTION:
 			return login(send_channel_binding)
 		except ldap3.core.exceptions.LDAPStrongerAuthRequiredResult:
 			raise ConnectionSetupError(self._signing_required_error(ldap3.SASL))
-		except _lazy('GSSError') as e:
+		except GSSError as e:
 			raise ConnectionSetupError(f"Kerberos sign and seal setup failed: {e}")
 		except ldap3.core.exceptions.LDAPInvalidCredentialsResult as e:
 			if CHANNEL_BINDING_ERROR not in str(e):
@@ -2756,8 +2723,8 @@ class CONNECTION:
 		if seal:
 			sasl_creds = response[0].get('saslCreds')
 			if not sasl_creds:
-				raise _lazy('GSSError')('Server did not return a Kerberos AP-REP token')
-			context = _lazy('accept_ap_rep')(SPNEGO_NegTokenResp(sasl_creds)['ResponseToken'], cipher, session_key, authenticator_time)
+				raise GSSError('Server did not return a Kerberos AP-REP token')
+			context = accept_ap_rep(SPNEGO_NegTokenResp(sasl_creds)['ResponseToken'], cipher, session_key, authenticator_time)
 			install_ldap_protection(connection, context, LDAP_SASL_BUFFER_SIZE)
 		else:
 			connection.session_security = None
@@ -2864,7 +2831,6 @@ class CONNECTION:
 
 	def init_adws_connection(self, target, domain=None, username=None, password=None, lmhash=None, nthash=None, aesKey='', kdcHost=None, use_kerberos=False, no_pass=False):
 		self.proto = "ADWS"
-		adws_mod = _lazy('adws')
 
 		adws_server_kwargs = {
 			"host": target,
@@ -2872,7 +2838,7 @@ class CONNECTION:
 			"get_info": ldap3.DSA,
 			"formatter": self._get_formatter()
 		}
-		adws_server = adws_mod.Server(**adws_server_kwargs)
+		adws_server = adws.Server(**adws_server_kwargs)
 
 		adws_connection_kwargs = {
 			"user": username,
@@ -2889,7 +2855,7 @@ class CONNECTION:
 			"connect_address": self._kerberos_transport_address(target) if use_kerberos else target,
 		}
 		try:
-			adws_connection = adws_mod.Connection(adws_server, **adws_connection_kwargs)
+			adws_connection = adws.Connection(adws_server, **adws_connection_kwargs)
 			apply_obfuscation(adws_connection, self.obfuscation)
 			# Pass cached TGT to avoid re-requesting from KDC
 			if use_kerberos and self.TGT:
@@ -3141,14 +3107,12 @@ class CONNECTION:
 					remote_host = resolved
 
 		ports = [445, 139]
-		smb_cls = _lazy('SMBConnection')
-		session_err_cls = _lazy('SessionError')
 		
 		for port in ports:
 			conn = None
 			try:
 				logging.debug(f"[SMB] Attempting connection to {host} ({remote_host}):{port}")
-				conn = smb_cls(host, remote_host, myName='localhost', sess_port=port, timeout=timeout)
+				conn = SMBConnection(host, remote_host, myName='localhost', sess_port=port, timeout=timeout)
 
 				if useKerberos:
 					self._handle_kerberos_smb_auth(
@@ -3175,7 +3139,7 @@ class CONNECTION:
 					except Exception: pass
 				logging.debug(f"[SMB] Connection failed to {host}:{port}: {str(e)}")
 				raise
-			except (session_err_cls, AssertionError) as e:
+			except (SessionError, AssertionError) as e:
 				if conn:
 					try: conn.close()
 					except Exception: pass
@@ -3240,17 +3204,17 @@ class CONNECTION:
 	@staticmethod
 	def get_dynamic_endpoint(interface, target, port=135, timeout=10):
 		if not isinstance(interface, bytes) and isinstance(interface, str):
-			interface = _lazy('uuidtup_to_bin')((interface, "0.0"))
+			interface = uuidtup_to_bin((interface, "0.0"))
 
 		string_binding = rf"ncacn_ip_tcp:{target}[{port}]"
 		logging.debug(f"[Connections:get_dynamic_endpoint] Connecting to {string_binding}")
-		rpctransport = _lazy('transport').DCERPCTransportFactory(string_binding)
+		rpctransport = transport.DCERPCTransportFactory(string_binding)
 		rpctransport.set_connect_timeout(timeout)
 		dce = rpctransport.get_dce_rpc()
 		dce.connect()
 		logging.debug(f"[Connections:get_dynamic_endpoint] Connected to {string_binding}")
 		try:
-			return _lazy('epm').hept_map(target, interface, protocol="ncacn_ip_tcp", dce=dce)
+			return epm.hept_map(target, interface, protocol="ncacn_ip_tcp", dce=dce)
 		finally:
 			try:
 				dce.disconnect()
@@ -3314,7 +3278,7 @@ class CONNECTION:
 		logging.debug(f"[RPCTransport] Using credentials: {username}, **********, {domain}, {lmhash}, {nthash}")
 
 		if not stringBindings:
-			stringBindings = self.get_dynamic_endpoint(_lazy('samr').MSRPC_UUID_SAMR, host, timeout=timeout)
+			stringBindings = self.get_dynamic_endpoint(samr.MSRPC_UUID_SAMR, host, timeout=timeout)
 
 		is_named_pipe = isinstance(stringBindings, str) and stringBindings.lower().startswith('ncacn_np:')
 		last_pooled_smb = None
@@ -3323,7 +3287,7 @@ class CONNECTION:
 			nonlocal last_pooled_smb
 			last_pooled_smb = None
 			logging.debug(f"[RPCTransport] Connecting to {stringBindings}")
-			rpctransport = _lazy('transport').DCERPCTransportFactory(stringBindings)
+			rpctransport = transport.DCERPCTransportFactory(stringBindings)
 			if port is not None:
 				rpctransport.set_dport(port)
 			if hasattr(rpctransport, 'set_connect_timeout'):
@@ -3393,13 +3357,13 @@ class CONNECTION:
 			dce = rpctransport.get_dce_rpc()
 			if auth:
 				if use_kerberos:
-					dce.set_auth_type(_lazy('RPC_C_AUTHN_GSS_NEGOTIATE'))
+					dce.set_auth_type(RPC_C_AUTHN_GSS_NEGOTIATE)
 				if authn_level is not None:
 					dce.set_auth_level(authn_level)
 				elif set_authn:
 					if not use_kerberos:
-						dce.set_auth_type(_lazy('RPC_C_AUTHN_WINNT'))
-					dce.set_auth_level(_lazy('RPC_C_AUTHN_LEVEL_PKT_PRIVACY'))
+						dce.set_auth_type(RPC_C_AUTHN_WINNT)
+					dce.set_auth_level(RPC_C_AUTHN_LEVEL_PKT_PRIVACY)
 			elif authn_level is not None:
 				dce.set_auth_level(authn_level)
 
@@ -3432,7 +3396,7 @@ class CONNECTION:
 			if raise_exceptions:
 				raise e
 			return None
-		except _lazy('SessionError') as e:
+		except SessionError as e:
 			logging.debug(f"[RPCTransport:SessionError] {str(e)}")
 			if raise_exceptions:
 				raise e
@@ -3459,11 +3423,7 @@ class CONNECTION:
 		use_kerberos = do_kerberos if do_kerberos is not None else getattr(self, 'use_kerberos', False)
 		explicit_creds = any(v is not None for v in (username, password, lmhash, nthash, aesKey))
 		eff_domain = domain if domain is not None else self._bind_domain()
-		dcom_cls = _lazy('DCOMConnection')
-		wmi_mod = _lazy('wmi')
-		null_val = _lazy('NULL')
-		dcerpc_err_cls = _lazy('DCERPCSessionError')
-		dcom = dcom_cls(
+		dcom = DCOMConnection(
 				target,
 				username if username is not None else self.username,
 				password if password is not None else ('' if explicit_creds else self.password),
@@ -3478,9 +3438,9 @@ class CONNECTION:
 			)
 		wmi_conn = None
 		try:
-			iInterface = dcom.CoCreateInstanceEx(wmi_mod.CLSID_WbemLevel1Login, wmi_mod.IID_IWbemLevel1Login)
-			iWbemLevel1Login = wmi_mod.IWbemLevel1Login(iInterface)
-			wmi_conn = iWbemLevel1Login.NTLMLogin(namespace, null_val, null_val)
+			iInterface = dcom.CoCreateInstanceEx(wmi.CLSID_WbemLevel1Login, wmi.IID_IWbemLevel1Login)
+			iWbemLevel1Login = wmi.IWbemLevel1Login(iInterface)
+			wmi_conn = iWbemLevel1Login.NTLMLogin(namespace, NULL, NULL)
 			iWbemLevel1Login.RemRelease()
 			wmi_lock = getattr(self, '_wmi_lock', None)
 			if wmi_lock is not None:
@@ -3492,7 +3452,7 @@ class CONNECTION:
 				self.dcom = dcom
 				self.wmi_conn = wmi_conn
 			return dcom, wmi_conn
-		except dcerpc_err_cls as e:
+		except DCERPCSessionError as e:
 			if hasattr(e, 'error_code') and e.error_code == 0x80041003:
 				logging.debug(f"[init_wmi_session] Access denied (0x80041003): {e}")
 				self._close_wmi_pair(dcom, wmi_conn)

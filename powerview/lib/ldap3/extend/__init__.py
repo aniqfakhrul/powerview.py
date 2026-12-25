@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from ldap3.extend.standard.PagedSearch import paged_search_generator, paged_search_accumulator
+from powerview.lib.adws.extend.standard.PagedSearch import adws_paged_search_generator, adws_paged_search_accumulator
 from ldap3.extend import StandardExtendedOperations, ExtendedOperationsRoot
 from ldap3 import SUBTREE, DEREF_ALWAYS
 
@@ -158,7 +159,6 @@ class CustomStandardExtendedOperations(StandardExtendedOperations):
 			read_at = datetime.now(timezone.utc)
 			if generator:
 				if self.use_adws:
-					from powerview.lib.adws.extend.standard.PagedSearch import adws_paged_search_generator
 					results = list(adws_paged_search_generator(self._connection, search_base, search_filter, search_scope, requested_attributes, size_limit, time_limit, types_only, get_operational_attributes, controls, paged_size, paged_criticality))
 				else:
 					results = list(paged_search_generator(self._connection,
@@ -176,7 +176,6 @@ class CustomStandardExtendedOperations(StandardExtendedOperations):
 												paged_criticality))
 			else:
 				if self.use_adws:
-					from powerview.lib.adws.extend.standard.PagedSearch import adws_paged_search_accumulator
 					results = list(adws_paged_search_accumulator(
 						self._connection,
 						search_base,
