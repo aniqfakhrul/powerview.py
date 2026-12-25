@@ -53,6 +53,12 @@ class SIMPLE_PERMISSIONS(Enum):
 	Read = 0x20094
 	Write = 0x200bc
 
+
+SE_DACL_PRESENT = 0x0004
+SE_SELF_RELATIVE = 0x8000
+EVERYONE_SID = 'S-1-1-0'
+FILE_ALL_ACCESS = SIMPLE_PERMISSIONS.FullControl.value | ACCESS_MASK.Synchronize.value
+
 class AccessControl:
 	@staticmethod
 	def create_empty_sd(
@@ -241,14 +247,36 @@ class AccessControl:
 		return sd
 
 	@staticmethod
-	def _ensure_dacl(sd):
-		if not sd['Dacl'] or not hasattr(sd['Dacl'], 'aces'):
+	def _load_sd(secDesc):
+		if isinstance(secDesc, list):
+			secDesc = b''.join(secDesc)
+		if secDesc:
+			sd = ldaptypes.SR_SECURITY_DESCRIPTOR()
+			sd.fromString(secDesc)
+			return sd
+		sd = AccessControl.create_empty_sd()
+		sd['Dacl'] = b''
+		return sd
+
+	@staticmethod
+	def _ensure_dacl(sd, default_ace_flags=0x00):
+		control = int(sd['Control']) if sd['Control'] else SE_SELF_RELATIVE
+		has_dacl = bool(control & SE_DACL_PRESENT) and bool(sd['Dacl']) and hasattr(sd['Dacl'], 'aces')
+		if not has_dacl:
 			acl = ldaptypes.ACL()
 			acl['AclRevision'] = 4
 			acl['Sbz1'] = 0
 			acl['Sbz2'] = 0
-			acl.aces = []
+			acl.aces = [
+				AccessControl.create_ace(
+					EVERYONE_SID,
+					FILE_ALL_ACCESS,
+					ldaptypes.ACCESS_ALLOWED_ACE.ACE_TYPE,
+					default_ace_flags,
+				)
+			]
 			sd['Dacl'] = acl
+		sd['Control'] = control | SE_DACL_PRESENT | SE_SELF_RELATIVE
 		return sd['Dacl']
 
 	@staticmethod
@@ -258,14 +286,11 @@ class AccessControl:
 		mask: int=SIMPLE_PERMISSIONS.FullControl.value, # Full Control
 		inherit: bool=True
 	):
-		sd = ldaptypes.SR_SECURITY_DESCRIPTOR()
-		if isinstance(secDesc, list):
-			secDesc = b''.join(secDesc)
-		sd.fromString(secDesc)
+		sd = AccessControl._load_sd(secDesc)
 		ace_flags = 0x00
 		if inherit:
 			ace_flags = ACE_FLAGS.CONTAINER_INHERIT_ACE.value + ACE_FLAGS.OBJECT_INHERIT_ACE.value
-		dacl = AccessControl._ensure_dacl(sd)
+		dacl = AccessControl._ensure_dacl(sd, default_ace_flags=ace_flags)
 		dacl.aces.append(
 			AccessControl.create_ace(
 				sid,
@@ -284,14 +309,11 @@ class AccessControl:
 		mask: int=SIMPLE_PERMISSIONS.FullControl.value,
 		inherit: bool=True
 	):
-		sd = ldaptypes.SR_SECURITY_DESCRIPTOR()
-		if isinstance(secDesc, list):
-			secDesc = b''.join(secDesc)
-		sd.fromString(secDesc)
+		sd = AccessControl._load_sd(secDesc)
 		ace_flags = 0x00
 		if inherit:
 			ace_flags = ACE_FLAGS.CONTAINER_INHERIT_ACE.value + ACE_FLAGS.OBJECT_INHERIT_ACE.value
-		dacl = AccessControl._ensure_dacl(sd)
+		dacl = AccessControl._ensure_dacl(sd, default_ace_flags=ace_flags)
 		dacl.aces.append(
 			AccessControl.create_ace(
 				sid,
