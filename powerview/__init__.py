@@ -677,7 +677,7 @@ def main():
                             # Normalise the plugin {"headers","rows"} shape into ordinary
                             # entries so -Count/-Where/-Select/-Json all operate on rows
                             # rather than on the two dict keys. The original rows are kept
-                            # so the legacy table rendering stays byte-for-byte identical.
+                            # so duplicate headers and ragged rows render without dict-zip loss.
                             _hdr_rows = _orig_rows = None
                             if isinstance(entries, dict) and "headers" in entries and "rows" in entries:
                                 _hdr_rows, _orig_rows = entries["headers"], entries["rows"]

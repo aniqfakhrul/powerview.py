@@ -392,6 +392,7 @@ def powerview_arg_parse(cmd):
 	get_localuser_parser.add_argument('-Server', action='store', dest='server')
 	get_localuser_parser.add_argument('-Select', action='store', dest='select', type=Helper.parse_select)
 	get_localuser_parser.add_argument('-Count', action='store_true', dest='count')
+	get_localuser_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	get_localuser_parser.add_argument('-OutFile', action='store', dest='outfile')
 
 	#computers
@@ -740,6 +741,7 @@ def powerview_arg_parse(cmd):
 	get_namedpipes_parser.add_argument('-Json', action='store_true', default=False, dest='json', help='Output results as JSON')
 	get_namedpipes_parser.add_argument('-Server', action='store', dest='server')
 	get_namedpipes_parser.add_argument('-Count', action='store_true', dest='count')
+	get_namedpipes_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	get_namedpipes_parser.add_argument('-OutFile', action='store', dest='outfile')
 	get_namedpipes_parser.add_argument('-Timeout', action='store', dest='timeout', type=int, default=5, help="Connection timeout in seconds (default: 5)")
 	get_namedpipes_parser.add_argument('-MaxThreads', action='store', dest='max_threads', type=int, default=10, help="Maximum number of concurrent threads (default: 10)")
@@ -753,6 +755,7 @@ def powerview_arg_parse(cmd):
 	get_netshare_parser.add_argument('-Json', action='store_true', default=False, dest='json', help='Output results as JSON')
 	get_netshare_parser.add_argument('-Server', action='store', dest='server')
 	get_netshare_parser.add_argument('-Count', action='store_true', dest='count')
+	get_netshare_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	get_netshare_parser.add_argument('-OutFile', action='store', dest='outfile')
 
 	# get-regloggedon
@@ -765,6 +768,7 @@ def powerview_arg_parse(cmd):
 	get_regloggedon_parser.add_argument('-SortBy', action='store', dest='sort_by')
 	get_regloggedon_parser.add_argument('-Server', action='store', dest='server')
 	get_regloggedon_parser.add_argument('-Count', action='store_true', dest='count')
+	get_regloggedon_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	get_regloggedon_parser.add_argument('-OutFile', action='store', dest='outfile')
 
 	# get-netcomputerinfo
@@ -781,6 +785,7 @@ def powerview_arg_parse(cmd):
 	get_netcomputerinfo_parser.add_argument('-Json', action='store_true', default=False, dest='json', help='Output results as JSON')
 	get_netcomputerinfo_parser.add_argument('-SortBy', action='store', dest='sort_by')
 	get_netcomputerinfo_parser.add_argument('-Count', action='store_true', dest='count')
+	get_netcomputerinfo_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	get_netcomputerinfo_parser.add_argument('-OutFile', action='store', dest='outfile')
 
 	# get-netloggedon
@@ -797,6 +802,7 @@ def powerview_arg_parse(cmd):
 	get_netloggedon_parser.add_argument('-SortBy', action='store', dest='sort_by')
 	get_netloggedon_parser.add_argument('-Server', action='store', dest='server')
 	get_netloggedon_parser.add_argument('-Count', action='store_true', dest='count')
+	get_netloggedon_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	get_netloggedon_parser.add_argument('-OutFile', action='store', dest='outfile')
 
 	# get-eventlog
@@ -872,6 +878,7 @@ def powerview_arg_parse(cmd):
 	get_netterminalsession_parser.add_argument('-SortBy', action='store', dest='sort_by')
 	get_netterminalsession_parser.add_argument('-Server', action='store', dest='server')
 	get_netterminalsession_parser.add_argument('-Count', action='store_true', dest='count')
+	get_netterminalsession_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	get_netterminalsession_parser.add_argument('-OutFile', action='store', dest='outfile')
 
 	# get-netprocess
@@ -891,6 +898,7 @@ def powerview_arg_parse(cmd):
 	get_netprocess_parser.add_argument('-SortBy', action='store', dest='sort_by')
 	get_netprocess_parser.add_argument('-Server', action='store', dest='server')
 	get_netprocess_parser.add_argument('-Count', action='store_true', dest='count')
+	get_netprocess_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	get_netprocess_parser.add_argument('-OutFile', action='store', dest='outfile')
 
 	# remove-netterminalsession
@@ -907,6 +915,7 @@ def powerview_arg_parse(cmd):
 	remove_netterminalsession_parser.add_argument('-OutFile', action='store', dest='outfile')
 	remove_netterminalsession_parser.add_argument('-TableView', nargs='?', const='default', default='', dest='tableview', help="Format the output as a table. Options: 'md', 'csv'. Defaults to standard table if no value is provided.", type=Helper.parse_tableview)
 	remove_netterminalsession_parser.add_argument('-Count', action='store_true', dest='count')
+	remove_netterminalsession_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 
 	# invoke-messagebox
 	invoke_messagebox_parser = subparsers.add_parser('Invoke-MessageBox', exit_on_error=False)
@@ -924,6 +933,7 @@ def powerview_arg_parse(cmd):
 	invoke_messagebox_parser.add_argument('-OutFile', action='store', dest='outfile')
 	invoke_messagebox_parser.add_argument('-TableView', nargs='?', const='default', default='', dest='tableview', help="Format the output as a table. Options: 'md', 'csv'. Defaults to standard table if no value is provided.", type=Helper.parse_tableview)
 	invoke_messagebox_parser.add_argument('-Count', action='store_true', dest='count')
+	invoke_messagebox_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 
 	# invoke-badsuccessor
 	invoke_badsuccessor_parser = subparsers.add_parser('Invoke-BadSuccessor', aliases=['Invoke-DMSASync'], exit_on_error=False)
@@ -937,6 +947,7 @@ def powerview_arg_parse(cmd):
 	invoke_badsuccessor_parser.add_argument('-TableView', nargs='?', const='default', default='', dest='tableview', help="Format the output as a table. Options: 'md', 'csv'. Defaults to standard table if no value is provided.", type=Helper.parse_tableview)
 	invoke_badsuccessor_parser.add_argument('-Json', action='store_true', default=False, dest='json', help='Output results as JSON')
 	invoke_badsuccessor_parser.add_argument('-Count', action='store_true', dest='count')
+	invoke_badsuccessor_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	invoke_badsuccessor_parser.add_argument('-NoCache', default=False, action='store_true', dest='nocache')
 	invoke_badsuccessor_parser.add_argument('-NoDelete', default=False, action='store_true', dest='no_delete')
 
@@ -954,6 +965,7 @@ def powerview_arg_parse(cmd):
 	logoff_session_parser.add_argument('-OutFile', action='store', dest='outfile')
 	logoff_session_parser.add_argument('-TableView', nargs='?', const='default', default='', dest='tableview', help="Format the output as a table. Options: 'md', 'csv'. Defaults to standard table if no value is provided.", type=Helper.parse_tableview)
 	logoff_session_parser.add_argument('-Count', action='store_true', dest='count')
+	logoff_session_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 
 	# stop-netprocess
 	stop_netprocess_parser = subparsers.add_parser('Stop-NetProcess', aliases=['taskkill'], exit_on_error=False)
@@ -971,6 +983,7 @@ def powerview_arg_parse(cmd):
 	stop_netprocess_parser.add_argument('-OutFile', action='store', dest='outfile')
 	stop_netprocess_parser.add_argument('-TableView', nargs='?', const='default', default='', dest='tableview', help="Format the output as a table. Options: 'md', 'csv'. Defaults to standard table if no value is provided.", type=Helper.parse_tableview)
 	stop_netprocess_parser.add_argument('-Count', action='store_true', dest='count')
+	stop_netprocess_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 
 	# stop-computer
 	stop_computer_parser = subparsers.add_parser('Stop-Computer', aliases=['Shutdown-Computer'], exit_on_error=False)
@@ -984,6 +997,7 @@ def powerview_arg_parse(cmd):
 	stop_computer_parser.add_argument('-Server', action='store', dest='server')
 	stop_computer_parser.add_argument('-OutFile', action='store', dest='outfile')
 	stop_computer_parser.add_argument('-TableView', nargs='?', const='default', default='', dest='tableview', help="Format the output as a table. Options: 'md', 'csv'. Defaults to standard table if no value is provided.", type=Helper.parse_tableview)
+	stop_computer_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 
 	# restart-computer
 	restart_computer_parser = subparsers.add_parser('Restart-Computer', aliases=['Reboot-Computer'], exit_on_error=False)
@@ -997,6 +1011,7 @@ def powerview_arg_parse(cmd):
 	restart_computer_parser.add_argument('-Server', action='store', dest='server')
 	restart_computer_parser.add_argument('-OutFile', action='store', dest='outfile')
 	restart_computer_parser.add_argument('-TableView', nargs='?', const='default', default='', dest='tableview', help="Format the output as a table. Options: 'md', 'csv'. Defaults to standard table if no value is provided.", type=Helper.parse_tableview)
+	restart_computer_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 
 	# get-netsession
 	get_netsession_parser = subparsers.add_parser('Get-NetSession', exit_on_error=False)
@@ -1012,6 +1027,7 @@ def powerview_arg_parse(cmd):
 	get_netsession_parser.add_argument('-SortBy', action='store', dest='sort_by')
 	get_netsession_parser.add_argument('-Server', action='store', dest='server')
 	get_netsession_parser.add_argument('-Count', action='store_true', dest='count')
+	get_netsession_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	get_netsession_parser.add_argument('-OutFile', action='store', dest='outfile')
 
 	# remove-netsession
@@ -1040,6 +1056,7 @@ def powerview_arg_parse(cmd):
 	get_netservice_parser.add_argument('-Json', action='store_true', default=False, dest='json', help='Output results as JSON')
 	get_netservice_parser.add_argument('-SortBy', action='store', dest='sort_by')
 	get_netservice_parser.add_argument('-Count', action='store_true', dest='count')
+	get_netservice_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	get_netservice_parser.add_argument('-OutFile', action='store', dest='outfile')
 
 	# remove-netservice
@@ -1096,6 +1113,7 @@ def powerview_arg_parse(cmd):
 	find_localadminaccess_parser.add_argument('-Json', action='store_true', default=False, dest='json', help='Output results as JSON')
 	find_localadminaccess_parser.add_argument('-Server', action='store', dest='server')
 	find_localadminaccess_parser.add_argument('-Count', action='store_true', dest='count')
+	find_localadminaccess_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	find_localadminaccess_parser.add_argument('-OutFile', action='store', dest='outfile')
 	find_localadminaccess_parser.add_argument('-NoCache', action='store_true', default=False, dest='no_cache')
 
@@ -1170,6 +1188,7 @@ def powerview_arg_parse(cmd):
 	get_exchangeserver_parser.add_argument('-Json', action='store_true', default=False, dest='json', help='Output results as JSON')
 	get_exchangeserver_parser.add_argument('-SortBy', action='store', dest='sort_by')
 	get_exchangeserver_parser.add_argument('-Count', action='store_true', dest='count')
+	get_exchangeserver_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	get_exchangeserver_parser.add_argument('-OutFile', action='store', dest='outfile')
 	get_exchangeserver_parser.add_argument('-NoCache', action='store_true', default=False, dest='no_cache')
 	get_exchangeserver_parser.add_argument('-NoVulnCheck', action='store_true', default=False, dest='no_vuln_check')
@@ -1317,6 +1336,7 @@ def powerview_arg_parse(cmd):
 	convertfrom_uacvalue_parser.add_argument('-Value', action='store', required=True, dest='value')
 	convertfrom_uacvalue_parser.add_argument('-TableView', nargs='?', const='default', default='', dest='tableview', help="Format the output as a table. Options: 'md', 'csv'. Defaults to standard table if no value is provided.", type=Helper.parse_tableview)
 	convertfrom_uacvalue_parser.add_argument('-Json', action='store_true', default=False, dest='json', help='Output results as JSON')
+	convertfrom_uacvalue_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	convertfrom_uacvalue_parser.add_argument('-OutFile', action='store', dest='outfile')
 	
 	# convert from sid
@@ -1674,6 +1694,7 @@ def powerview_arg_parse(cmd):
 
 	get_plugin_parser = subparsers.add_parser('Get-Plugin', exit_on_error=False)
 	get_plugin_parser.add_argument('-OutFile', action='store', dest='outfile')
+	get_plugin_parser.add_argument('-NoWrap', action='store_true', default=False, dest='nowrap')
 	enable_plugin_parser = subparsers.add_parser('Enable-Plugin', exit_on_error=False)
 	enable_plugin_parser.add_argument('-Name', action='store', dest='name', required=True)
 	disable_plugin_parser = subparsers.add_parser('Disable-Plugin', exit_on_error=False)

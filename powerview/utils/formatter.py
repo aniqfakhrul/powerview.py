@@ -22,6 +22,9 @@ from collections.abc import Mapping
 _RELATIVE_TIME_RE = re.compile(
     r'^(.+?)\s(\((?:today|in [^()]+|[^()]+ ago)\))$'
 )
+_TRUNCATED_LIST_RE = re.compile(
+    r'^\.\.\.\s*\(truncated,\s*\d+\s+of\s+(\d+)\s+items\s+shown\)$'
+)
 
 _TITLE_KEYS = (
     'sAMAccountName',
@@ -130,6 +133,9 @@ _STATUS_KEYS = frozenset({
 _STATUS_SUCCESS = frozenset({'true', 'enabled', 'active', 'connected', 'running', 'alive', 'yes'})
 _STATUS_MUTED = frozenset({'false', 'disabled', 'inactive', 'disconnected', 'no'})
 _STATUS_DANGER = frozenset({'stopped', 'dead', 'locked', 'expired', 'error', 'failed', 'down'})
+
+# Security-critical columns must never be hidden behind "+N more" or line caps.
+_NO_COMPACT_TABLE_KEYS = _FLAG_KEYS | _RIGHTS_KEYS | frozenset({'vulnerabilities'})
 
 
 def _wrap_ansi(text, limit):
@@ -259,6 +265,8 @@ class FORMATTER:
             'padding': 5,                  # Extra padding for attribute names
             'nested_indent': 3,            # Indentation for nested values
             'max_list_items': 100,         # Maximum items to show in lists
+            'table_max_cell_lines': 4,     # Maximum list lines per cell in TTY table view
+            'table_max_wrapped_lines': 12, # Maximum wrapped lines per cell in TTY table view
             'table_format': 'simple',      # Default table format
             'csv_quote_all': True,         # Quote all CSV fields
             'show_empty_values': False,    # Show attributes with empty values
@@ -351,6 +359,242 @@ class FORMATTER:
         table_format = self.args.tableview if hasattr(self.args, 'tableview') else self.config['table_format']
         return TABLE_FMT_MAP.get(table_format, "simple")
 
+    @staticmethod
+    def _pad_visible(text, width, align="left"):
+        vis_len = len(strip_ansi(text))
+        pad = max(0, width - vis_len)
+        if align == "right":
+            return f"{' ' * pad}{text}"
+        if align == "center":
+            left = pad // 2
+            return f"{' ' * left}{text}{' ' * (pad - left)}"
+        return f"{text}{' ' * pad}"
+
+    @staticmethod
+    def _budget_column_widths(natural, min_widths, available):
+        widths = list(natural)
+        if sum(widths) <= available:
+            return widths
+        if len(widths) == 1:
+            return [max(1, available)]
+
+        while sum(widths) > available:
+            shrinkable = [i for i, w in enumerate(widths) if w > min_widths[i]]
+            if not shrinkable:
+                break
+            hi = max(widths[i] for i in shrinkable)
+            at_hi = [i for i in shrinkable if widths[i] == hi]
+            below_hi = [widths[i] for i in shrinkable if widths[i] < hi]
+            floor = max(below_hi + [min_widths[i] for i in at_hi])
+            excess = sum(widths) - available
+            drop = min(hi - floor, (excess + len(at_hi) - 1) // len(at_hi))
+            if drop <= 0:
+                break
+            for idx in at_hi:
+                step = min(drop, widths[idx] - min_widths[idx], sum(widths) - available)
+                if step > 0:
+                    widths[idx] -= step
+                if sum(widths) <= available:
+                    break
+        return widths
+
+    def _table_hint_flags(self):
+        """Return (supports_select, supports_nowrap) for the active command."""
+        module = getattr(self.args, 'module', None)
+        if isinstance(module, str) and module:
+            from powerview.utils.completer import COMMANDS
+            mod_cf = module.casefold()
+            for cmd, flags in COMMANDS.items():
+                if cmd.casefold() == mod_cf:
+                    lower_flags = {f.casefold() for f in flags}
+                    return ('-select' in lower_flags, '-nowrap' in lower_flags)
+            return (False, False)
+        return (hasattr(self.args, 'select'), hasattr(self.args, 'nowrap'))
+
+    def _format_table_styled(self, entries: list, headers: list, align: str = None):
+        headers = list(headers) if headers else []
+        num_cols = max(len(headers), max((len(row) for row in entries), default=0))
+        if num_cols == 0:
+            return ""
+
+        col_headers = [str(headers[i]) if i < len(headers) else "" for i in range(num_cols)]
+        nowrap = bool(getattr(self.args, "nowrap", False))
+        max_cell_lines = self.config.get('table_max_cell_lines', 4)
+        max_wrapped_lines = self.config.get('table_max_wrapped_lines', 12)
+        col_gap = 2
+        gap_str = " " * col_gap
+        cell_align = align if align in ("left", "right", "center") else "left"
+
+        # Prepare semantically styled cell line lists per row.
+        styled_rows = []
+        col_compacted = [False] * num_cols
+        for row in entries:
+            styled_row = []
+            for col_idx in range(num_cols):
+                raw_val = row[col_idx] if col_idx < len(row) else ""
+                text = "" if raw_val is None else str(raw_val)
+                text = text.replace("\r\n", "\n").replace("\r", "\n")
+                raw_lines = text.split("\n")
+                if not any(line.strip() for line in raw_lines):
+                    styled_row.append([style("·", Theme.MUTED)])
+                    continue
+
+                header_key = col_headers[col_idx]
+                protect_cell = header_key.casefold() in _NO_COMPACT_TABLE_KEYS
+                compacted_suffix = None
+                if not nowrap and not protect_cell and max_cell_lines and len(raw_lines) > max_cell_lines:
+                    total_items = len(raw_lines)
+                    trunc_match = _TRUNCATED_LIST_RE.match(raw_lines[-1].strip())
+                    if trunc_match:
+                        total_items = int(trunc_match.group(1))
+                    extra = total_items - max_cell_lines
+                    raw_lines = raw_lines[:max_cell_lines]
+                    if extra > 0:
+                        compacted_suffix = style(f"+{extra} more", Theme.MUTED, Theme.ITALIC)
+                        col_compacted[col_idx] = True
+
+                cell_lines = [self._style_value(header_key, line) for line in raw_lines]
+                if compacted_suffix is not None:
+                    cell_lines.append(compacted_suffix)
+                styled_row.append(cell_lines)
+            styled_rows.append(styled_row)
+
+        natural = []
+        for col_idx in range(num_cols):
+            max_w = len(strip_ansi(col_headers[col_idx]))
+            for row in styled_rows:
+                for line in row[col_idx]:
+                    w = len(strip_ansi(line))
+                    if w > max_w:
+                        max_w = w
+            natural.append(max(1, max_w))
+
+        shown_cols = num_cols
+        hidden_cols = 0
+        if nowrap:
+            col_widths = natural
+        else:
+            term_width = terminal_columns(fallback=100)
+            min_widths = [min(natural[i], 24) for i in range(num_cols)]
+            shown_cols = 0
+            used = 0
+            for i in range(num_cols):
+                needed = min_widths[i] + (col_gap if shown_cols > 0 else 0)
+                if shown_cols > 0 and used + needed > term_width:
+                    break
+                used += needed
+                shown_cols += 1
+            shown_cols = max(1, shown_cols)
+            hidden_cols = num_cols - shown_cols
+
+            col_headers = col_headers[:shown_cols]
+            natural = natural[:shown_cols]
+            min_widths = min_widths[:shown_cols]
+            col_compacted = col_compacted[:shown_cols]
+            styled_rows = [row[:shown_cols] for row in styled_rows]
+
+            available = max(1, term_width - col_gap * (shown_cols - 1))
+            col_widths = self._budget_column_widths(natural, min_widths, available)
+
+        any_compacted = any(col_compacted)
+
+        # Wrap headers and cells to budgeted widths.
+        wrapped_headers = [
+            _wrap_ansi(col_headers[i], col_widths[i]) if not nowrap else (col_headers[i].splitlines() or [""])
+            for i in range(shown_cols)
+        ]
+        wrapped_rows = []
+        for row in styled_rows:
+            wrapped_row = []
+            for i in range(shown_cols):
+                if nowrap:
+                    wrapped_row.append(row[i])
+                else:
+                    lines = []
+                    for line in row[i]:
+                        lines.extend(_wrap_ansi(line, col_widths[i]))
+                    protect_cell = col_headers[i].casefold() in _NO_COMPACT_TABLE_KEYS
+                    if not protect_cell and max_wrapped_lines and len(lines) > max_wrapped_lines:
+                        keep = max(1, max_wrapped_lines - 1)
+                        extra_lines = len(lines) - keep
+                        unit = "line" if extra_lines == 1 else "lines"
+                        suffix = f"… (+{extra_lines} {unit})"
+                        if len(suffix) > col_widths[i]:
+                            suffix = f"… +{extra_lines}"
+                        if len(suffix) > col_widths[i]:
+                            suffix = suffix[:col_widths[i]]
+                        lines = lines[:keep] + [style(suffix, Theme.MUTED, Theme.ITALIC)]
+                        any_compacted = True
+                    wrapped_row.append(lines or [""])
+            wrapped_rows.append(wrapped_row)
+
+        # Tighten widths to actual rendered content after word wrapping.
+        final_widths = []
+        for i in range(shown_cols):
+            w = max((len(strip_ansi(line)) for line in wrapped_headers[i]), default=1)
+            for row in wrapped_rows:
+                for line in row[i]:
+                    lw = len(strip_ansi(line))
+                    if lw > w:
+                        w = lw
+            final_widths.append(max(1, min(w, col_widths[i]) if not nowrap else w))
+
+        out_lines = []
+        has_headers = any(h.strip() for h in col_headers)
+        if has_headers:
+            header_height = max(len(h) for h in wrapped_headers)
+            for line_idx in range(header_height):
+                parts = []
+                for col_idx in range(shown_cols):
+                    h_text = wrapped_headers[col_idx][line_idx] if line_idx < len(wrapped_headers[col_idx]) else ""
+                    styled_h = style(h_text, Theme.BOLD) if h_text else ""
+                    parts.append(self._pad_visible(styled_h, final_widths[col_idx], "left"))
+                out_lines.append(gap_str.join(parts).rstrip())
+            out_lines.append(
+                gap_str.join(style("─" * final_widths[i], Theme.HAIRLINE) for i in range(shown_cols))
+            )
+
+        total_width = sum(final_widths) + col_gap * (shown_cols - 1)
+        row_sep = style("─" * total_width, Theme.HAIRLINE)
+        prev_height = 1
+
+        for row_idx, row in enumerate(wrapped_rows):
+            row_height = max(len(cell) for cell in row)
+            if row_idx > 0 and (row_height > 1 or prev_height > 1):
+                out_lines.append(row_sep)
+            prev_height = row_height
+            for line_idx in range(row_height):
+                parts = []
+                for col_idx in range(shown_cols):
+                    cell_text = row[col_idx][line_idx] if line_idx < len(row[col_idx]) else ""
+                    parts.append(self._pad_visible(cell_text, final_widths[col_idx], cell_align))
+                out_lines.append(gap_str.join(parts).rstrip())
+
+        footer_parts = []
+        if wrapped_rows:
+            row_word = "row" if len(wrapped_rows) == 1 else "rows"
+            footer_parts.append(f"{len(wrapped_rows)} {row_word}")
+        supports_select, supports_nowrap = self._table_hint_flags()
+        if hidden_cols > 0:
+            if supports_select and supports_nowrap:
+                hint = " (use -Select or -NoWrap)"
+            elif supports_nowrap:
+                hint = " (use -NoWrap)"
+            elif supports_select:
+                hint = " (use -Select)"
+            else:
+                hint = ""
+            footer_parts.append(f"showing {shown_cols} of {num_cols} columns{hint}")
+        elif any_compacted and supports_nowrap:
+            footer_parts.append("use -NoWrap to expand")
+        if self.last_results_from_cache:
+            footer_parts.append("cached")
+        if footer_parts:
+            out_lines.append("")
+            out_lines.append(style(" · ".join(footer_parts), Theme.MUTED))
+
+        return "\n".join(out_lines)
+
     def print_table(self, entries: list, headers: list, align: str = None):
         table_format = self.resolve_table_format()
 
@@ -369,6 +613,7 @@ class FORMATTER:
                     if i < len(header_list)
                 })
             table_res = json.dumps(rows, indent=2, ensure_ascii=False)
+            file_res = table_res
         elif table_format == "csv":
             output = StringIO()
             csv_writer = csv.writer(output, quoting=csv.QUOTE_ALL if self.config['csv_quote_all'] else csv.QUOTE_MINIMAL)
@@ -377,6 +622,19 @@ class FORMATTER:
             csv_writer.writerows(filtered_entries)
             table_res = output.getvalue()
             output.close()
+            file_res = table_res
+        elif self._styled and table_format == "simple":
+            table_res = self._format_table_styled(filtered_entries, headers, align=align)
+            file_res = None
+            if getattr(self.args, "outfile", None):
+                file_res = strip_ansi(
+                    table(
+                        filtered_entries,
+                        headers,
+                        numalign="left" if not align else align,
+                        tablefmt="simple"
+                    )
+                )
         else:
             table_res = table(
                 filtered_entries,
@@ -384,8 +642,9 @@ class FORMATTER:
                 numalign="left" if not align else align,
                 tablefmt=table_format
             )
-        if getattr(self.args, "outfile", None):
-            LOG.write_to_file(self.args.outfile, table_res)
+            file_res = strip_ansi(table_res) if table_format == "simple" else table_res
+        if getattr(self.args, "outfile", None) and file_res is not None:
+            LOG.write_to_file(self.args.outfile, file_res)
         print(table_res)
         print()
 
