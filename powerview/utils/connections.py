@@ -951,6 +951,17 @@ class CONNECTION:
 			return ldap3.Tls(validate=ssl.CERT_NONE, version=ssl.PROTOCOL_TLSv1, ciphers='ALL:@SECLEVEL=0')
 		return ldap3.Tls(validate=ssl.CERT_NONE, version=ssl.PROTOCOL_TLS_CLIENT)
 
+	@staticmethod
+	def _schannel_tls(key_file_path, cert_file_path, legacy=False):
+		return ldap3.Tls(
+			local_private_key_file=key_file_path,
+			local_certificate_file=cert_file_path,
+			validate=ssl.CERT_NONE,
+			version=ssl.PROTOCOL_TLSv1 if legacy else ssl.PROTOCOL_TLS_CLIENT,
+			ciphers="ALL:@SECLEVEL=0",
+			ssl_options=[ssl.OP_ALL],
+		)
+
 	def _wants_channel_binding(self, use_ssl, channel_binding=None):
 		if channel_binding is None:
 			channel_binding = getattr(self, 'channel_binding', True)
@@ -1759,6 +1770,7 @@ class CONNECTION:
 					time.sleep(backoff_time)
 
 				if (retry_count == 0 and not fresh
+						and not getattr(self, 'do_certificate', False)
 						and getattr(self.ldap_session, 'authentication', None) != ldap3.NTLM
 						and getattr(self.ldap_session, 'sasl_mechanism', None) != ldap3.KERBEROS):
 					# NTLM and Kerberos sessions need a fresh transport; ldap3's rebind would redo the bind natively.
@@ -1939,6 +1951,13 @@ class CONNECTION:
 				raise ConnectionSetupError("Certificate (--pfx) authentication is not supported over ADWS. Use LDAPS, LDAP, GC or GC-SSL")
 			logging.debug("Using Schannel, trying to authenticate with provided certificate")
 
+			# Active Directory only honors SASL EXTERNAL dn: credentials over StartTLS.
+			if self.ldap_user_dn and self.use_ldaps and not getattr(self, '_explicit_tls_proto', False):
+				logging.debug("--ldap-user-dn requires StartTLS SASL EXTERNAL; using LDAP with StartTLS")
+				if getattr(self, 'port', None) == 636:
+					self.port = None
+				self.set_proto("ldap")
+
 			try:
 				key_file = tempfile.NamedTemporaryFile(delete=False)
 				key_file.write(key_to_pem(self.key))
@@ -1964,16 +1983,43 @@ class CONNECTION:
 			self._temp_cert_files = [key_file.name, cert_file.name]
 			logging.debug(f"Key File: {key_file.name}")
 			logging.debug(f"Cert File: {cert_file.name}")
-			tls = ldap3.Tls(
-					local_private_key_file=key_file.name,
-					local_certificate_file=cert_file.name,
-					validate=ssl.CERT_NONE,
-					version=ssl.PROTOCOL_TLS_CLIENT,
-					ciphers="ALL:@SECLEVEL=0",
-					ssl_options=[ssl.OP_ALL],
-				)
+
+			def _connect_schannel():
+				tls = self._schannel_tls(key_file.name, cert_file.name)
+				try:
+					return self.init_ldap_schannel_connection(target, tls)
+				except (ldap3.core.exceptions.LDAPSocketOpenError, ConnectionResetError, ssl.SSLError) as tls_error:
+					if not self._is_tcp_connect_failure(tls_error):
+						logging.debug('Schannel TLS handshake failed, retrying with legacy TLS 1.0')
+						return self.init_ldap_schannel_connection(
+							target,
+							self._schannel_tls(key_file.name, cert_file.name, legacy=True),
+						)
+					raise
+
 			try:
-				self.ldap_server, self.ldap_session = self.init_ldap_schannel_connection(target, tls)
+				try:
+					self.ldap_server, self.ldap_session = _connect_schannel()
+				except (ldap3.core.exceptions.LDAPSocketOpenError, ConnectionResetError, ssl.SSLError) as schannel_error:
+					if self.use_ldaps:
+						logging.warning(f"LDAPS Schannel connection failed ({schannel_error}); falling back to LDAP with StartTLS")
+						if getattr(self, 'port', None) == 636:
+							self.port = None
+						self.set_proto("ldap")
+					elif self.use_gc_ldaps:
+						logging.warning(f"GC-SSL Schannel connection failed ({schannel_error}); falling back to GC with StartTLS")
+						if getattr(self, 'port', None) == 3269:
+							self.port = None
+						self.set_proto("gc")
+					else:
+						logging.error(f"Error during schannel authentication with error: {schannel_error}")
+						raise ConnectionSetupError(f"Schannel authentication failed: {schannel_error}") from schannel_error
+
+					try:
+						self.ldap_server, self.ldap_session = _connect_schannel()
+					except (ldap3.core.exceptions.LDAPSocketOpenError, ConnectionResetError, ssl.SSLError) as fallback_error:
+						logging.error(f"Error during schannel StartTLS fallback: {fallback_error}")
+						raise ConnectionSetupError(f"Schannel authentication failed: {fallback_error}") from fallback_error
 			finally:
 				for path in list(self._temp_cert_files):
 					try:
@@ -2642,23 +2688,30 @@ class CONNECTION:
 			ldap_server_kwargs["port"] = port
 
 		ldap_server = ldap3.Server(**ldap_server_kwargs)
+		implicit_ssl = bool(ldap_server_kwargs.get("use_ssl"))
 
-		ldap_connection_kwargs = {
-			"receive_timeout": getattr(self.args, "ldap_timeout", 30),
-			"server": ldap_server,
-			"user": None,
-			"raise_exceptions": True,
-			"authentication": ldap3.SASL,
-			"sasl_mechanism": ldap3.EXTERNAL
-		}
-
-		if self.ldap_user_dn:
-			ldap_connection_kwargs["sasl_credentials"] = f"dn:{self.ldap_user_dn}"
-
-		if ldap_server_kwargs.get("use_ssl"):
-			ldap_connection_kwargs["auto_bind"] = ldap3.AUTO_BIND_NO_TLS
+		if implicit_ssl:
+			# Active Directory authenticates LDAPS/GC-SSL client certificates
+			# implicitly during the TLS handshake and rejects SASL EXTERNAL binds.
+			if self.ldap_user_dn:
+				logging.warning("--ldap-user-dn is only used with StartTLS (--use-ldap or --use-gc); LDAPS maps the certificate implicitly")
+			ldap_connection_kwargs = {
+				"receive_timeout": getattr(self.args, "ldap_timeout", 30),
+				"server": ldap_server,
+				"raise_exceptions": True,
+			}
 		else:
-			ldap_connection_kwargs["auto_bind"] = ldap3.AUTO_BIND_TLS_BEFORE_BIND
+			ldap_connection_kwargs = {
+				"receive_timeout": getattr(self.args, "ldap_timeout", 30),
+				"server": ldap_server,
+				"user": None,
+				"raise_exceptions": True,
+				"authentication": ldap3.SASL,
+				"sasl_mechanism": ldap3.EXTERNAL,
+				"auto_bind": ldap3.AUTO_BIND_TLS_BEFORE_BIND,
+			}
+			if self.ldap_user_dn:
+				ldap_connection_kwargs["sasl_credentials"] = f"dn:{self.ldap_user_dn}"
 
 		ldap_session = None
 		try:
@@ -2666,6 +2719,22 @@ class CONNECTION:
 			for k, v in ldap_connection_kwargs.items():
 				logging.debug(f'  {k}: {v}')
 			ldap_session = self._new_ldap3_connection(**ldap_connection_kwargs)
+			if implicit_ssl:
+				if ldap_session.closed:
+					ldap_session.open()
+				whoami = ldap_session.extend.standard.who_am_i()
+				if not whoami:
+					raise ConnectionSetupError(
+						"Schannel authentication failed: server did not authenticate the supplied certificate"
+					)
+				ldap_session.bound = True
+		except (ldap3.core.exceptions.LDAPSocketOpenError, ConnectionResetError, ssl.SSLError, ConnectionSetupError):
+			if ldap_session is not None:
+				try:
+					ldap_session.unbind()
+				except Exception:
+					pass
+			raise
 		except ldap3.core.exceptions.LDAPInvalidCredentialsResult as e:
 			if ldap_session is not None:
 				try:
