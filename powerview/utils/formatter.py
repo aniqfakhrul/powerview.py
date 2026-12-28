@@ -571,9 +571,6 @@ class FORMATTER:
                 out_lines.append(gap_str.join(parts).rstrip())
 
         footer_parts = []
-        if wrapped_rows:
-            row_word = "row" if len(wrapped_rows) == 1 else "rows"
-            footer_parts.append(f"{len(wrapped_rows)} {row_word}")
         supports_select, supports_nowrap = self._table_hint_flags()
         if hidden_cols > 0:
             if supports_select and supports_nowrap:
@@ -587,8 +584,6 @@ class FORMATTER:
             footer_parts.append(f"showing {shown_cols} of {num_cols} columns{hint}")
         elif any_compacted and supports_nowrap:
             footer_parts.append("use -NoWrap to expand")
-        if self.last_results_from_cache:
-            footer_parts.append("cached")
         if footer_parts:
             out_lines.append("")
             out_lines.append(style(" · ".join(footer_parts), Theme.MUTED))
