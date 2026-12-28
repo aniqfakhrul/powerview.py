@@ -1953,7 +1953,7 @@ class CONNECTION:
 
 			# Active Directory only honors SASL EXTERNAL dn: credentials over StartTLS.
 			if self.ldap_user_dn and self.use_ldaps and not getattr(self, '_explicit_tls_proto', False):
-				logging.debug("--ldap-user-dn requires StartTLS SASL EXTERNAL; using LDAP with StartTLS")
+				logging.info("--ldap-user-dn requires StartTLS SASL EXTERNAL; using LDAP with StartTLS")
 				if getattr(self, 'port', None) == 636:
 					self.port = None
 				self.set_proto("ldap")
@@ -1990,23 +1990,32 @@ class CONNECTION:
 					return self.init_ldap_schannel_connection(target, tls)
 				except (ldap3.core.exceptions.LDAPSocketOpenError, ConnectionResetError, ssl.SSLError) as tls_error:
 					if not self._is_tcp_connect_failure(tls_error):
-						logging.debug('Schannel TLS handshake failed, retrying with legacy TLS 1.0')
-						return self.init_ldap_schannel_connection(
-							target,
-							self._schannel_tls(key_file.name, cert_file.name, legacy=True),
-						)
+						logging.debug(f'Schannel TLS handshake failed ({tls_error}), retrying with legacy TLS 1.0')
+						try:
+							return self.init_ldap_schannel_connection(
+								target,
+								self._schannel_tls(key_file.name, cert_file.name, legacy=True),
+							)
+						except (ldap3.core.exceptions.LDAPSocketOpenError, ConnectionResetError, ssl.SSLError) as legacy_error:
+							logging.debug(f'Schannel legacy TLS 1.0 retry failed ({legacy_error})')
+							raise tls_error from legacy_error
 					raise
 
 			try:
 				try:
 					self.ldap_server, self.ldap_session = _connect_schannel()
 				except (ldap3.core.exceptions.LDAPSocketOpenError, ConnectionResetError, ssl.SSLError) as schannel_error:
+					saved_proto = None
+					saved_port = getattr(self, 'port', None)
+					saved_proto_name = getattr(self, 'proto', None)
 					if self.use_ldaps:
+						saved_proto = "ldaps"
 						logging.warning(f"LDAPS Schannel connection failed ({schannel_error}); falling back to LDAP with StartTLS")
 						if getattr(self, 'port', None) == 636:
 							self.port = None
 						self.set_proto("ldap")
 					elif self.use_gc_ldaps:
+						saved_proto = "gc_ldaps"
 						logging.warning(f"GC-SSL Schannel connection failed ({schannel_error}); falling back to GC with StartTLS")
 						if getattr(self, 'port', None) == 3269:
 							self.port = None
@@ -2018,8 +2027,16 @@ class CONNECTION:
 					try:
 						self.ldap_server, self.ldap_session = _connect_schannel()
 					except (ldap3.core.exceptions.LDAPSocketOpenError, ConnectionResetError, ssl.SSLError) as fallback_error:
+						self.set_proto(saved_proto)
+						self.port = saved_port
+						self.proto = saved_proto_name
 						logging.error(f"Error during schannel StartTLS fallback: {fallback_error}")
 						raise ConnectionSetupError(f"Schannel authentication failed: {fallback_error}") from fallback_error
+					except Exception:
+						self.set_proto(saved_proto)
+						self.port = saved_port
+						self.proto = saved_proto_name
+						raise
 			finally:
 				for path in list(self._temp_cert_files):
 					try:
